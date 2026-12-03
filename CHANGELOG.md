@@ -6,14 +6,102 @@ All notable changes to `oxideav-vp9` are recorded here.
 
 ### Added
 
+- Registry / direct encoder: `gop` option (keyframe interval in frames;
+  `0`, the default, keeps the single leading keyframe),
+  `Vp9EncoderOptions::with_gop`, and `Vp9Encoder::force_keyframe( )`
+  for a keyframe on the next frame. Every keyframe restarts the
+  reference chain, the probability banks and the loop-filter delta
+  baseline, and exactly those packets carry `flags.keyframe`; a fresh
+  decoder started at any of them reproduces the full decode from that
+  frame on (pinned for the lossy and lossless paths). Measured on a
+  448x256 fractal zoom, 72 frames, q = 110: a 24-frame interval costs
+  +2.6 % bytes against the single-keyframe stream.
+- Encoder `effort` option (`0..=2`, default `1`) and
+  `reference_search` (the batch entry points' exhaustive search, byte
+  for byte), with `Vp9EncoderOptions::with_effort` /
+  `with_reference_search`. The ladder's lossy inter path is new:
+  - **motion search**: a predictor-centred pattern search over an
+    edge-extended reference grid (±64 pixels, unclamped row slices,
+    early SAD cut-off, candidates ranked by `SAD + lambda * bits`)
+    replaces the scan of all 289 vectors of a ±8 window;
+  - **partition plan**: decided top-down from 64x64 by comparing one
+    vector for the whole block against its four children plus their
+    syntax, so coherent motion codes one vector and noise no longer
+    fragments the tree into 8x8 leaves;
+  - **mode decision**: ZEROMV, both §6.5 predictors (NEARESTMV /
+    NEARMV — no vector bits) and the searched NEWMV are priced in
+    bits, the NEWMV by its difference from the predictor it is coded
+    against;
+  - **transform size and skip**: elected by distortion plus `lambda`
+    times estimated token bits instead of a non-zero count;
+  - **keyframes** at three quarters of `q`, their partition tree,
+    transform sizes and modes planned by rate-distortion (each node
+    as one leaf against its four children) instead of the
+    quadrant-mean rule that left nearly every block at 64x64 with
+    32x32 transforms: a 448x256 fractal keyframe drops from 16.0 kB at
+    42.9 dB to 10.3 kB at 47.0 dB, a synthetic test pattern from
+    17.4 kB at 42.7 dB to 7.4 kB at 49.9 dB;
+  - **loop filter**: the level by a bracketing descent (eleven passes
+    at most) instead of all 63 levels, eight sharpness values and
+    sixty delta probes.
+  Effort `0` drops below-8x8 splits and the interpolation-kernel
+  election and tries two transform sizes (BD-rate −33 % against the
+  previous output); `2` tries every transform size and elects the
+  loop-filter deltas (−38.4 %, 1.8x the time of `1`).
+- Encoder `threads` option (default serial) and
+  `Encoder::set_execution_context`: the coded bytes are identical at
+  every thread count. Threads work on tile columns (an inter frame's
+  leaves are planned and reconstructed per tile column, each column
+  independent of the others by §6.4.4 / §6.5), on the superblocks of a
+  keyframe's partition plan, and on the loop-filter level probes.
+  Measured on 10 frames of 1280x720 with a keyframe every 4:
+  0.240 → 0.137 s/frame at 4 threads; 1920x1080: 0.538 → 0.299.
+- Encoder `tile_columns` option (`tile_cols_log2`; default `-1` = by
+  width: one column below 768 pixels, two at 1280, four at 1920, eight
+  at 3840 — every column at least six superblocks wide). Two columns
+  cost +0.2 % bytes on a 1920x1080 pan.
+- Encoder `time_base` option (`"num/den"` seconds per `pts` tick) and
+  `Vp9Encoder::time_base( )`.
+- Fuzz target `encode_effort_ladder` (framework encoder across
+  geometries, chroma layouts, efforts, quantizers and keyframe
+  intervals: must decode, thread-invariant bytes, every keyframe a
+  random access point) and the same oracle as a seeded 16-case
+  integration test.
+- `examples/encode_yuv.rs`: raw planar video → IVF through the
+  framework encoder, with options and a per-frame wall time.
 - `Default` on `Vp9DecodedFrame`; `with_<field>` setters on `Vp9EncoderOptions` and `Vp9DecodedFrame`.
 
 ### Changed
+
+- The framework encoder's default lossy stream changed (see the
+  `effort` ladder under Added): on 448x256 clips at q 60..180 it is
+  **about 10x faster** (0.158 → 0.016 s/frame and 106 502 → 77 117
+  bytes at 41.3 → 41.5 dB on a 24-frame fractal zoom at q = 110, one
+  thread) and **BD-rate −38 %** on average against the
+  previous output (fractal zoom −38 %, synthetic test pattern −13 %,
+  two textured pans with noise −55 % / −46 %; PSNR against the
+  source measured with a black-box decoder). `reference_search=true`
+  restores the previous bytes.
+- A frame's loop-filter header re-assembly rewrites the decisions of
+  the first encode instead of searching the frame a second time
+  (byte-identical; 1.75x on the reference search).
 
 - API hygiene: `Error`, `Vp9EncoderOptions` and `Vp9DecodedFrame` are now `#[non_exhaustive]`. The §6/§7 syntax and loop-filter internals were already `#[doc(hidden)]`.
 
 ### Fixed
 
+- Encoder packet timing: packets were stamped with a 1/1000 time base
+  while carrying the input `pts` unchanged, and had no duration — frame
+  counts 0, 1, 2 at 24 fps read as one millisecond apart. Packets are
+  now on the time base the `pts` are in — the frame period
+  (`frame_rate.den / frame_rate.num`) or the `time_base` option — with
+  `dts == pts` and a one-frame `duration`. Without a frame rate or a
+  `time_base` the unit is unknown: the base stays 1/1000 and no
+  duration is claimed.
+- Encoder option bag: keys in a foreign dotted namespace (`mkv.*`,
+  `mp4.*`, `avi.*`, ... — container track records a pipeline forwards)
+  no longer fail construction; `vp9.<name>` is the bare option
+  `<name>`; unknown bare / `vp9.` keys are still rejected.
 - Framework `Vp9Decoder` under a multi-thread budget, a frame failing
   while later frames are in flight: the packet being submitted when the
   failure surfaced was dropped instead of decoded (a keyframe right
@@ -45,6 +133,10 @@ All notable changes to `oxideav-vp9` are recorded here.
   a 352x288 eight-frame GOP; 99.9 % of the pool, within 0.13–0.25 dB
   of the full-size plan on the test GOPs. Sequences under 32 luma
   samples on an axis take the full-size first pass.
+- `benches/decode_sweep.sh` also generates `_adapt` streams
+  (`frame_parallel_decoding_mode = 0`) next to the non-adapting ones,
+  and states the flag explicitly for both, since it decides how far
+  consecutive frames' entropy decodes can overlap.
 - `benches/decode_sweep.sh`: regenerates the 1080p / 2160p decode
   benchmark streams with a black-box encoder, checks the output of
   every thread budget against a black-box decode, and prints the fps
@@ -52,6 +144,61 @@ All notable changes to `oxideav-vp9` are recorded here.
 
 ### Performance
 
+- Threading, streams with backward adaptation
+  (`error_resilient_mode = 0`, `frame_parallel_decoding_mode = 0`,
+  `refresh_frame_context = 1`): the next frame cannot start before the
+  §8.4 adaptation has the current frame's symbol counts, and the
+  entropy-decode jobs that produce them used to wait in the pool's
+  queue behind the reconstruction of earlier frames. The submitting
+  thread now runs the frame's still-queued entropy-decode jobs itself
+  (`WorkerPool::run_queued`; such a job blocks only on mode-info rows
+  published by earlier frames' entropy-decode jobs, which the helpers
+  reach on their own, so the FIFO deadlock argument is untouched).
+  1080p 8-bit single-tile adapting stream at a 2-thread budget:
+  110 → 210 fps (interleaved medians of five, loaded machine); other
+  budgets and non-adapting streams unchanged. Output byte-identical
+  at every budget.
+- §8.5.2.4 inter prediction, blocks whose taps reach past the plane
+  edge: the edge-replicated footprint is gathered into the caller's
+  reusable working storage (as `u16`) instead of a freshly zeroed
+  20 KiB stack array per block. Output unchanged.
+- §8.5.2.4 inter prediction: blocks 4 / 8 / 16 / 32 / 64 samples wide
+  (every width the partition produces) run through a kernel compiled
+  for that width — each row is a fixed-size array, so the column
+  loops have constant bounds and a row costs one bounds check per
+  slice instead of one per tap and column group; the vertical-only
+  case looks each reference row up once instead of eight times.
+  Other widths keep the general form. Output unchanged (pinned
+  against the per-sample form at every width, phase, filter and bit
+  depth). Instructions retired, single thread, 120 frames: 1080p
+  8-bit 16.86 G → 13.93 G, 1080p 10-bit 21.27 G → 18.88 G.
+- §8.8 loop filter (the decoder's row jobs), output unchanged:
+  - the §8.8.2 steps 1-14 / §8.8.3 / §8.8.4 decisions are resolved
+    once per superblock row into a byte per `(edge, mode-info unit)`
+    — the luma plane with one visit per mode-info cell (a cell owns
+    exactly its boundary edge and its middle edge), both chroma planes
+    from one shared plan — instead of once per edge position and
+    plane; an edge with nothing to filter is skipped on one 64-bit
+    compare, and runs of equal decisions are filtered as one span of
+    any length;
+  - the lane kernel is instantiated per lane count (16, and 8 for
+    short tails and 4:2:0 chroma units), orientation and `filterSize`:
+    the 4-wide instance evaluates no flatness test, and a 16-wide edge
+    loads `p7..p4` / `q4..q7` only when some position passes the
+    8-wide flatness test; only the taps of the widest filter that
+    actually ran are stored;
+  - vertical edges (taps along a row) transpose through a stride-4
+    de-interleave / interleave of four taps per row with one bounds
+    check per row, instead of one scalar load and store per sample.
+  Instructions retired, single thread, whole decode (120 frames):
+  1080p 8-bit 5 Mb/s 19.42 G → 16.86 G (-13 %), 2160p 8-bit 16 Mb/s
+  65.1 G → 55.6 G. The loop filter's own cost (a decode with the
+  filter against the same decode with the filter work skipped) on
+  the 1080p stream: 5.84 G → 3.28 G instructions (-44 %), 1.06 G →
+  0.71 G cycles (-33 %); 2160p: 21.7 G → 12.2 G instructions, 3.67 G
+  → 2.49 G cycles. As a part of single-thread decode time (cycles)
+  that is 29 % → 24 % at 1080p — the rest of the decode got faster
+  in the same round, so the share did not halve.
 - Decode speed, 120-frame streams, same machine before → after
   (fps): 1080p 8-bit single-tile 85 → 149 on one thread and 263 → 765
   on eight; 1080p 10-bit 4-tile 76 → 127 / 415 → 711; 2160p 8-bit

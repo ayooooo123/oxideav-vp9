@@ -179,6 +179,7 @@ pub(crate) fn lossless_keyframe_header_ex(
 
 /// Encoder-side reconstruction state: the three working planes plus the
 /// frame geometry needed to mirror the decoder's per-block prediction.
+#[derive(Clone)]
 pub(crate) struct ReconState {
     /// Reconstruction planes (luma, U, V) at the MI-padded extents,
     /// zero-initialised exactly like the decoder's `CurrFrame`.
@@ -1306,6 +1307,329 @@ pub(crate) fn plan_keyframe_tree(
         }
     }
     plan
+}
+
+/// [`plan_keyframe_tree`] by **rate-distortion**: every node from
+/// `BLOCK_64X64` down is costed as one leaf — for each of its two
+/// largest transform sizes, the intra modes with the least prediction
+/// SAD, then the residual's distortion after quantisation plus
+/// `lambda` times its estimated token bits ([`crate::rdoq::block_rd`])
+/// — and compared with the sum of its four children plus the split's
+/// syntax. A node whose residual quantises away entirely stays whole.
+/// Predictions read the source planes (the neighbours a good
+/// reconstruction approximates), so the plan is a pure function of the
+/// frame; the encode that follows replays it against the true
+/// reconstruction.
+///
+/// The quadrant-mean rule of [`plan_keyframe_tree`] keeps almost every
+/// block at 64x64 with 32x32 transforms (the means of an edge-crossed
+/// block rarely differ by a whole quantizer step); here a block is as
+/// small as its detail pays for and as large as flat content allows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_keyframe_tree_rd(
+    targets: &[Plane; 3],
+    mi_rows: u32,
+    mi_cols: u32,
+    ssx: bool,
+    ssy: bool,
+    bit_depth: u32,
+    base_q_idx: u8,
+    threads: usize,
+) -> crate::frame_writer::KeyframeTreePlan {
+    use crate::frame_writer::KeyframeTreePlan;
+    use crate::residual::BLOCK_64X64;
+
+    let quant = QuantizationParams {
+        base_q_idx,
+        delta_q_y_dc: 0,
+        delta_q_uv_dc: 0,
+        delta_q_uv_ac: 0,
+        lossless: false,
+    };
+    let seg = SegmentationParams::default_disabled();
+    let bd8 = bit_depth as u8;
+    let q = |plane: usize| {
+        (
+            get_dc_quant(plane, &seg, &quant, 0, bd8),
+            get_ac_quant(plane, &seg, &quant, 0, bd8),
+        )
+    };
+    let new_planner = || IntraRdPlanner {
+        targets,
+        scratch: [targets[0].clone(), targets[1].clone(), targets[2].clone()],
+        mi_rows,
+        mi_cols,
+        ssx,
+        ssy,
+        bit_depth,
+        quant: [q(0), q(1), q(2)],
+        bit: crate::rdoq::mode_lambda(q(0).1),
+    };
+    let mut plan = KeyframeTreePlan {
+        tx_mode: crate::compressed::TxMode::TxModeSelect,
+        partitions: std::collections::HashMap::new(),
+        leaves: std::collections::HashMap::new(),
+    };
+    // Every superblock is planned from the source alone, so they are
+    // independent: one planner per worker, superblocks handed out by a
+    // shared counter, the subtrees merged afterwards (the maps are
+    // keyed by position, so the order of merging is immaterial).
+    let roots: Vec<(u32, u32)> = (0..mi_rows)
+        .step_by(8)
+        .flat_map(|r| (0..mi_cols).step_by(8).map(move |c| (r, c)))
+        .collect();
+    let workers = threads.min(roots.len());
+    let subtrees: Vec<IntraSubtree> = if workers > 1 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut planner = new_planner();
+                        let mut out = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(r, c)) = roots.get(i) else { break };
+                            out.push(planner.node(r, c, BLOCK_64X64));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("intra plan worker panicked"))
+                .collect()
+        })
+    } else {
+        let mut planner = new_planner();
+        roots
+            .iter()
+            .map(|&(r, c)| planner.node(r, c, BLOCK_64X64))
+            .collect()
+    };
+    for sub in subtrees {
+        plan.partitions.extend(sub.partitions);
+        plan.leaves.extend(sub.leaves);
+    }
+    plan
+}
+
+/// A decided subtree of the intra plan: its cost and its entries of
+/// the two [`crate::frame_writer::KeyframeTreePlan`] maps.
+struct IntraSubtree {
+    cost: u64,
+    partitions: Vec<((u32, u32, u8), u8)>,
+    leaves: Vec<((u32, u32), crate::frame_writer::TreeLeafPlan)>,
+}
+
+/// Frame-level state of the [`plan_keyframe_tree_rd`] recursion.
+struct IntraRdPlanner<'t> {
+    targets: &'t [Plane; 3],
+    /// A copy of the targets every trial predicts into and restores.
+    scratch: [Plane; 3],
+    mi_rows: u32,
+    mi_cols: u32,
+    ssx: bool,
+    ssy: bool,
+    bit_depth: u32,
+    /// `(dc_q, ac_q)` per plane.
+    quant: [(i32, i32); 3],
+    /// The cost of one syntax bit ([`crate::rdoq::mode_lambda`]).
+    bit: u64,
+}
+
+impl IntraRdPlanner<'_> {
+    /// Estimated bits of a leaf's mode + transform-size syntax, and of
+    /// one partition symbol.
+    const LEAF_BITS: u64 = 6;
+    const PARTITION_BITS: u64 = 2;
+
+    /// Distortion + rate of coding the leaf with the given transform
+    /// size and modes; the second value is whether every block
+    /// quantised to zero.
+    fn leaf_cost(
+        &mut self,
+        r: u32,
+        c: u32,
+        bsize: u8,
+        tx_size: u32,
+        modes: (u8, u8),
+    ) -> (u64, bool) {
+        use crate::residual::{
+            NUM_4X4_BLOCKS_HIGH_LOOKUP, NUM_4X4_BLOCKS_WIDE_LOOKUP, get_uv_tx_size,
+        };
+        let mut cost = 0u64;
+        let mut all_zero = true;
+        let mut block = [0i64; 32 * 32];
+        let mut orig = [0i64; 32 * 32];
+        for plane in 0..3usize {
+            let (sub_x, sub_y) = (plane > 0 && self.ssx, plane > 0 && self.ssy);
+            let tx_sz = if plane == 0 {
+                tx_size
+            } else {
+                get_uv_tx_size(tx_size, bsize, self.ssx, self.ssy)
+            };
+            let mode = PredMode::from_raw(if plane == 0 { modes.0 } else { modes.1 })
+                .expect("mode in range");
+            let plane_sz = get_plane_block_size(bsize, plane, self.ssx, self.ssy);
+            let n4w = NUM_4X4_BLOCKS_WIDE_LOOKUP[plane_sz as usize];
+            let n4h = NUM_4X4_BLOCKS_HIGH_LOOKUP[plane_sz as usize];
+            let step = 1u32 << tx_sz;
+            let base_x = ((c * 8) >> u32::from(sub_x)) as usize;
+            let base_y = ((r * 8) >> u32::from(sub_y)) as usize;
+            let max_x = ((self.mi_cols * 8) >> u32::from(sub_x)) as usize - 1;
+            let max_y = ((self.mi_rows * 8) >> u32::from(sub_y)) as usize - 1;
+            let n0 = 4usize << tx_sz;
+            let (dc_q, ac_q) = self.quant[plane];
+            let pw = self.targets[plane].width();
+            let mut y = 0u32;
+            while y < n4h {
+                let mut x = 0u32;
+                while x < n4w {
+                    let sx = base_x + (4 * x) as usize;
+                    let sy = base_y + (4 * y) as usize;
+                    if sx + n0 - 1 <= max_x && sy + n0 - 1 <= max_y {
+                        predict_intra(
+                            &mut self.scratch[plane],
+                            sx,
+                            sy,
+                            c > 0 || x > 0,
+                            r > 0 || y > 0,
+                            x + step < n4w,
+                            tx_sz,
+                            mode,
+                            max_x,
+                            max_y,
+                            self.bit_depth,
+                        );
+                        let ts = self.targets[plane].samples();
+                        let ps = self.scratch[plane].samples_mut();
+                        let blk = &mut block[..n0 * n0];
+                        for (i, out) in blk.chunks_exact_mut(n0).enumerate() {
+                            let at = (sy + i) * pw + sx;
+                            for ((o, &t), p) in out
+                                .iter_mut()
+                                .zip(&ts[at..at + n0])
+                                .zip(&mut ps[at..at + n0])
+                            {
+                                *o = i64::from(t) - i64::from(*p);
+                                // Restore the source sample for the
+                                // next block's neighbours.
+                                *p = t;
+                            }
+                        }
+                        crate::fwd_transform::forward_dct_2d_folded(blk, tx_sz + 2);
+                        let org = &mut orig[..n0 * n0];
+                        org.copy_from_slice(blk);
+                        crate::fwd_transform::quantize_block_tx(
+                            blk,
+                            dc_q,
+                            ac_q,
+                            tx_sz,
+                            self.bit_depth,
+                        );
+                        all_zero &= blk.iter().all(|&v| v == 0);
+                        let b = crate::rdoq::block_rd(org, blk, plane, tx_sz, dc_q, ac_q);
+                        cost += b.coded + b.rate;
+                    }
+                    x += step;
+                }
+                y += step;
+            }
+        }
+        (cost, all_zero)
+    }
+
+    fn node(&mut self, r: u32, c: u32, bsize: u8) -> IntraSubtree {
+        use crate::frame_writer::TreeLeafPlan;
+        use crate::partition::{
+            NUM_8X8_BLOCKS_WIDE_LOOKUP, PARTITION_NONE, PARTITION_SPLIT, SUBSIZE_LOOKUP,
+        };
+        use crate::residual::{BLOCK_8X8 as B8, MAX_TXSIZE_LOOKUP};
+        let mut out = IntraSubtree {
+            cost: 0,
+            partitions: Vec::new(),
+            leaves: Vec::new(),
+        };
+        if r >= self.mi_rows || c >= self.mi_cols {
+            return out;
+        }
+        let n8 = u32::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[bsize as usize]);
+        let half = n8 >> 1;
+        let contained = r + n8 <= self.mi_rows && c + n8 <= self.mi_cols;
+
+        // The node as one leaf: its two largest transform sizes.
+        let mut whole: Option<(u64, bool, TreeLeafPlan)> = None;
+        if contained {
+            let max_tx = MAX_TXSIZE_LOOKUP[bsize as usize];
+            for tx_size in (max_tx.saturating_sub(1)..=max_tx).rev() {
+                let modes = select_leaf_modes(
+                    &mut self.scratch,
+                    self.targets,
+                    r,
+                    c,
+                    bsize,
+                    tx_size,
+                    self.mi_rows,
+                    self.mi_cols,
+                    self.ssx,
+                    self.ssy,
+                    self.bit_depth,
+                );
+                let (rd, all_zero) = self.leaf_cost(r, c, bsize, tx_size, modes);
+                let cost = rd + self.bit * Self::LEAF_BITS;
+                if whole.as_ref().is_none_or(|w| cost < w.0) {
+                    whole = Some((
+                        cost,
+                        all_zero,
+                        TreeLeafPlan {
+                            mi_size: bsize,
+                            tx_size,
+                            y_mode: modes.0,
+                            uv_mode: modes.1,
+                            skip: false,
+                            segment_id: 0,
+                        },
+                    ));
+                }
+                if all_zero {
+                    break;
+                }
+            }
+        }
+        let keep = |out: &mut IntraSubtree, cost: u64, leaf: TreeLeafPlan| {
+            out.cost = cost;
+            out.partitions.push(((r, c, bsize), PARTITION_NONE));
+            out.leaves.push(((r, c), leaf));
+        };
+        if let Some((cost, all_zero, leaf)) = whole
+            && (bsize == B8 || all_zero)
+        {
+            keep(&mut out, cost, leaf);
+            return out;
+        }
+
+        let subsize = SUBSIZE_LOOKUP[PARTITION_SPLIT as usize][bsize as usize];
+        let mut split = IntraSubtree {
+            cost: self.bit * Self::PARTITION_BITS,
+            partitions: vec![((r, c, bsize), PARTITION_SPLIT)],
+            leaves: Vec::new(),
+        };
+        for (dr, dc) in [(0, 0), (0, half), (half, 0), (half, half)] {
+            let child = self.node(r + dr, c + dc, subsize);
+            split.cost += child.cost;
+            split.partitions.extend(child.partitions);
+            split.leaves.extend(child.leaves);
+        }
+        match whole {
+            Some((cost, _, leaf)) if cost <= split.cost => {
+                keep(&mut out, cost, leaf);
+                out
+            }
+            _ => split,
+        }
+    }
 }
 
 /// Frame-level inputs of the [`plan_keyframe_tree`] recursion.
@@ -2595,72 +2919,11 @@ fn refine_leaf_mv_subpel(
     bit_depth: u32,
     scratch: &mut Plane,
 ) -> ([i32; 2], u64) {
-    use crate::partition::{NUM_8X8_BLOCKS_HIGH_LOOKUP, NUM_8X8_BLOCKS_WIDE_LOOKUP};
-
-    let num8x8w = u32::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[mi_size as usize]);
-    let num8x8h = u32::from(NUM_8X8_BLOCKS_HIGH_LOOKUP[mi_size as usize]);
-    let base_x = (c * 8) as usize;
-    let base_y = (r * 8) as usize;
-    let maxx = (mi_cols * 8) as usize;
-    let maxy = (mi_rows * 8) as usize;
-    let region_w = (num8x8w * 8) as usize;
-    let region_h = (num8x8h * 8) as usize;
-
-    let (samples, stride) = reference[0];
     let sad_of = |mv: [i32; 2]| -> u64 {
-        let block_mvs = [[mv; 4], [[0i32; 2]; 4]];
-        let refs = RefPlanes {
-            list: [
-                Some(RefPlane {
-                    samples,
-                    stride,
-                    ref_frame_width: vis_w as i32,
-                    ref_frame_height: vis_h as i32,
-                    bands: None,
-                }),
-                None,
-            ],
-        };
-        let grid = BlockGrid {
-            mi_row: r as i32,
-            mi_col: c as i32,
-            mi_rows: mi_rows as i32,
-            mi_cols: mi_cols as i32,
-            mi_size,
-        };
-        let geom = ScaleGeom {
-            ref_frame_width: vis_w as i32,
-            ref_frame_height: vis_h as i32,
-            frame_width: vis_w as i32,
-            frame_height: vis_h as i32,
-            subsampling_x: false,
-            subsampling_y: false,
-        };
-        let args = InterPredArgs {
-            plane: 0,
-            x: base_x as i32,
-            y: base_y as i32,
-            w: region_w,
-            h: region_h,
-            block_idx: 0,
-            interp_filter: 0, // EIGHTTAP — what the leaf will code.
-            bit_depth,
-            is_compound: false,
-        };
-        predict_inter(
-            scratch, &args, &grid, &geom, &block_mvs, &refs, false, false,
-        );
-        let mut sad = 0u64;
-        for i in 0..region_h {
-            for j in 0..region_w {
-                let (x, y) = (base_x + j, base_y + i);
-                if x < maxx && y < maxy {
-                    let d = targets[0].get(x, y) - scratch.get(x, y);
-                    sad += d.unsigned_abs() as u64;
-                }
-            }
-        }
-        sad
+        leaf_mv_sad(
+            targets, reference, vis_w, vis_h, r, c, mi_size, mv, mi_cols, mi_rows, bit_depth,
+            scratch,
+        )
     };
 
     // Round 458: the descent revisits candidates — every move keeps up
@@ -3291,6 +3554,47 @@ fn plan_inter_partitions(
     search_range: i32,
     sub8x8: bool,
 ) -> (InterPartitionMap, InterMvHints, InterSub8x8Hints) {
+    plan_inter_partitions_with(
+        targets,
+        reference,
+        ref_w,
+        ref_h,
+        mi_cols,
+        mi_rows,
+        search_range,
+        sub8x8,
+        None,
+    )
+}
+
+/// The pattern-search inputs of [`plan_inter_partitions_with`]: the
+/// frame's [`crate::motion_search::Search`] over the LAST reference and
+/// the previous frame's motion field (co-located predictors).
+pub(crate) struct PatternPlan<'a> {
+    pub search: &'a crate::motion_search::Search<'a>,
+    pub prev: Option<&'a crate::frame_writer::PrevMotionField>,
+}
+
+/// [`plan_inter_partitions`] with the per-cell vectors found either by
+/// the exhaustive window scan (`pattern == None`) or by the
+/// predictor-centred pattern search: each 8x8 cell, in raster order,
+/// starts from its already-searched left / above / above-left /
+/// above-right neighbours and the previous frame's co-located vector,
+/// and the sub-8x8 probe (run only on cells whose single-vector error
+/// could repay a split at all) starts each quadrant from the cell's
+/// vector and those of the four adjacent cells.
+#[allow(clippy::too_many_arguments)]
+fn plan_inter_partitions_with(
+    targets: &[Plane; 3],
+    reference: &[(&[i32], usize); 3],
+    ref_w: u32,
+    ref_h: u32,
+    mi_cols: u32,
+    mi_rows: u32,
+    search_range: i32,
+    sub8x8: bool,
+    pattern: Option<&PatternPlan<'_>>,
+) -> (InterPartitionMap, InterMvHints, InterSub8x8Hints) {
     use crate::partition::{
         NUM_8X8_BLOCKS_WIDE_LOOKUP, PARTITION_HORZ, PARTITION_NONE, PARTITION_SPLIT,
         PARTITION_VERT, SUBSIZE_LOOKUP,
@@ -3301,7 +3605,29 @@ fn plan_inter_partitions(
     // (margin-adjusted) single-vector SAD.
     let mut field = vec![(0i32, 0i32); (mi_rows * mi_cols) as usize];
     let mut cell_sad = vec![0u64; (mi_rows * mi_cols) as usize];
-    if search_range > 0 {
+    // Pattern search: the tree is decided top-down (see
+    // [`TopDownPlan`]); `decided` then holds, per cell, the block size
+    // of the leaf covering it.
+    let mut decided: Option<Vec<u8>> = None;
+    if let Some(pp) = pattern.filter(|_| search_range > 0) {
+        let mut td = TopDownPlan {
+            search: pp.search,
+            prev: pp.prev,
+            mi_rows,
+            mi_cols,
+            field: std::mem::take(&mut field),
+            cell_cost: std::mem::take(&mut cell_sad),
+            decided: vec![crate::residual::BLOCK_8X8; (mi_rows * mi_cols) as usize],
+        };
+        for r in (0..mi_rows).step_by(8) {
+            for c in (0..mi_cols).step_by(8) {
+                td.node(r, c, BLOCK_64X64, None);
+            }
+        }
+        field = td.field;
+        cell_sad = td.cell_cost;
+        decided = Some(td.decided);
+    } else if search_range > 0 {
         for r in 0..mi_rows {
             for c in 0..mi_cols {
                 let ((dy, dx), best_sad, zero_sad) = search_block_mv(
@@ -3333,6 +3659,25 @@ fn plan_inter_partitions(
         for r in 0..mi_rows {
             for c in 0..mi_cols {
                 let cell = (r * mi_cols + c) as usize;
+                // A split needs `sub_sad + margin * n_mvs < cell_sad`
+                // with at least two coded vectors: below that floor no
+                // quadrant result can elect one.
+                if pattern.is_some() && cell_sad[cell] <= 2 * SUB8X8_SPLIT_MARGIN_PER_MV {
+                    continue;
+                }
+                let mut near = [field[cell]; 5];
+                if c > 0 {
+                    near[1] = field[cell - 1];
+                }
+                if c + 1 < mi_cols {
+                    near[2] = field[cell + 1];
+                }
+                if r > 0 {
+                    near[3] = field[cell - mi_cols as usize];
+                }
+                if r + 1 < mi_rows {
+                    near[4] = field[cell + mi_cols as usize];
+                }
                 // Quadrants in §6.4.16 idy * 2 + idx layout.
                 let mut qmv = [(0i32, 0i32); 4];
                 let mut qsad = [0u64; 4];
@@ -3340,18 +3685,29 @@ fn plan_inter_partitions(
                     .into_iter()
                     .enumerate()
                 {
-                    let ((dy, dx), best_sad, zero_sad) = search_block_mv_wh(
-                        &targets[0],
-                        reference[0].0,
-                        reference[0].1,
-                        ref_w as i32,
-                        ref_h as i32,
-                        (c * 8) as i32 + 4 * dx2,
-                        (r * 8) as i32 + 4 * dy2,
-                        4,
-                        4,
-                        search_range,
-                    );
+                    let ((dy, dx), best_sad, zero_sad) = if let Some(pp) = pattern {
+                        pp.search.block(
+                            (c * 8) as i32 + 4 * dx2,
+                            (r * 8) as i32 + 4 * dy2,
+                            4,
+                            4,
+                            &near,
+                            near[0],
+                        )
+                    } else {
+                        search_block_mv_wh(
+                            &targets[0],
+                            reference[0].0,
+                            reference[0].1,
+                            ref_w as i32,
+                            ref_h as i32,
+                            (c * 8) as i32 + 4 * dx2,
+                            (r * 8) as i32 + 4 * dy2,
+                            4,
+                            4,
+                            search_range,
+                        )
+                    };
                     if (dy, dx) != (0, 0) && best_sad + SUB8X8_QUAD_MARGIN < zero_sad {
                         qmv[q] = (dy, dx);
                         qsad[q] = best_sad;
@@ -3407,6 +3763,7 @@ fn plan_inter_partitions(
         hints: &mut InterMvHints,
         sub_hints: &InterSub8x8Hints,
         field: &[(i32, i32)],
+        decided: Option<&[u8]>,
         mi_rows: u32,
         mi_cols: u32,
         r: u32,
@@ -3422,7 +3779,10 @@ fn plan_inter_partitions(
         let contained = (r + num8x8) <= mi_rows && (c + num8x8) <= mi_cols;
 
         let mut merge = contained && bsize != B8;
-        if merge {
+        if let Some(decided) = decided {
+            // The top-down plan already chose this node's fate.
+            merge = merge && decided[(r * mi_cols + c) as usize] >= bsize;
+        } else if merge {
             let mv0 = field[(r * mi_cols + c) as usize];
             'scan: for i in 0..num8x8 {
                 for j in 0..num8x8 {
@@ -3458,6 +3818,7 @@ fn plan_inter_partitions(
                 hints,
                 sub_hints,
                 field,
+                decided,
                 mi_rows,
                 mi_cols,
                 r + dr,
@@ -3474,6 +3835,7 @@ fn plan_inter_partitions(
                 &mut hints,
                 &sub_hints,
                 &field,
+                decided.as_deref(),
                 mi_rows,
                 mi_cols,
                 r,
@@ -3483,6 +3845,220 @@ fn plan_inter_partitions(
         }
     }
     (partitions, hints, sub_hints)
+}
+
+/// Top-down partition plan of the pattern search: every node from
+/// `BLOCK_64X64` down searches one vector for its whole area and costs
+/// it as `SAD + lambda * bits`; a node whose match is (all but) exact
+/// stays whole, any other compares that cost
+/// with the sum of its four children (plus the split's own syntax) and
+/// keeps the cheaper. Motion that is coherent over a large area thus
+/// codes one vector, and a split has to buy more prediction error than
+/// the vectors it adds cost — so sample noise, which gives every small
+/// block a slightly different best match, no longer fragments the tree.
+struct TopDownPlan<'a> {
+    search: &'a crate::motion_search::Search<'a>,
+    prev: Option<&'a crate::frame_writer::PrevMotionField>,
+    mi_rows: u32,
+    mi_cols: u32,
+    /// Per-cell vector `(dy, dx)` of the leaf covering the cell.
+    field: Vec<(i32, i32)>,
+    /// Per-cell cost of an 8x8 leaf (0 inside larger leaves).
+    cell_cost: Vec<u64>,
+    /// Per-cell block size of the covering leaf.
+    decided: Vec<u8>,
+}
+
+impl TopDownPlan<'_> {
+    /// Estimated bits of a leaf's mode syntax and of one more level of
+    /// partition syntax.
+    const LEAF_BITS: u64 = 4;
+    const SPLIT_BITS: u64 = 2;
+
+    fn node(&mut self, r: u32, c: u32, bsize: u8, parent: Option<(i32, i32)>) -> u64 {
+        use crate::partition::{NUM_8X8_BLOCKS_WIDE_LOOKUP, PARTITION_SPLIT, SUBSIZE_LOOKUP};
+        use crate::residual::BLOCK_8X8 as B8;
+        if r >= self.mi_rows || c >= self.mi_cols {
+            return 0;
+        }
+        let (mi_rows, mi_cols) = (self.mi_rows, self.mi_cols);
+        let n8 = u32::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[bsize as usize]);
+        let half = n8 >> 1;
+        let contained = r + n8 <= mi_rows && c + n8 <= mi_cols;
+        let lambda = u64::from(self.search.lambda);
+
+        let mut whole: Option<((i32, i32), u64, u64)> = None;
+        if contained {
+            let at = |rr: u32, cc: u32| self.field[(rr * mi_cols + cc) as usize];
+            let mut cands = [(0i32, 0i32); 5];
+            let mut n = 0;
+            if c > 0 {
+                cands[n] = at(r, c - 1);
+                n += 1;
+            }
+            if r > 0 {
+                cands[n] = at(r - 1, c);
+                n += 1;
+                if c + n8 < mi_cols {
+                    cands[n] = at(r - 1, c + n8);
+                    n += 1;
+                }
+            }
+            if let Some(p) = parent {
+                cands[n] = p;
+                n += 1;
+            }
+            if let Some(prev) = self.prev {
+                let i = 2 * (r * mi_cols + c) as usize;
+                if prev.ref_frames.get(i).copied() == Some(crate::mode_info::LAST_FRAME) {
+                    let mv = prev.mvs[i];
+                    cands[n] = ((i32::from(mv.0) + 4) >> 3, (i32::from(mv.1) + 4) >> 3);
+                    n += 1;
+                }
+            }
+            let anchor = if n > 0 { cands[0] } else { (0, 0) };
+            let px = (n8 * 8) as usize;
+            let (mv, sad, _zero) =
+                self.search
+                    .block((c * 8) as i32, (r * 8) as i32, px, px, &cands[..n], anchor);
+            let bits = Self::LEAF_BITS + u64::from(crate::motion_search::vector_bits(mv, anchor));
+            whole = Some((mv, sad, sad + lambda * bits));
+        }
+
+        let keep = |this: &mut Self, mv: (i32, i32), cost: u64| {
+            for i in 0..n8 {
+                for j in 0..n8 {
+                    let cell = ((r + i) * mi_cols + c + j) as usize;
+                    this.field[cell] = mv;
+                    this.decided[cell] = bsize;
+                    this.cell_cost[cell] = if bsize == B8 { cost } else { 0 };
+                }
+            }
+        };
+
+        if bsize == B8 {
+            let (mv, _, cost) = whole.expect("an 8x8 cell is always contained");
+            keep(self, mv, cost);
+            return cost;
+        }
+        if let Some((mv, sad, cost)) = whole {
+            // An (all but) exact match: smaller blocks have nothing
+            // left to win.
+            let area = u64::from(n8 * 8) * u64::from(n8 * 8);
+            if 8 * sad <= area {
+                keep(self, mv, cost);
+                return cost;
+            }
+        }
+        let subsize = SUBSIZE_LOOKUP[PARTITION_SPLIT as usize][bsize as usize];
+        let mut split = lambda * Self::SPLIT_BITS;
+        let seed = whole.map(|w| w.0).or(parent);
+        for (dr, dc) in [(0, 0), (0, half), (half, 0), (half, half)] {
+            split += self.node(r + dr, c + dc, subsize, seed);
+        }
+        match whole {
+            Some((mv, _, cost)) if cost <= split => {
+                keep(self, mv, cost);
+                cost
+            }
+            _ => split,
+        }
+    }
+}
+
+/// Luma SAD of one `>= BLOCK_8X8` leaf predicted from `reference` at
+/// the eighth-pel vector `mv` through the decoder's §8.5.2 process
+/// (`EIGHTTAP`), over the leaf's region clipped to the MI-padded plane.
+#[allow(clippy::too_many_arguments)]
+fn leaf_mv_sad(
+    targets: &[Plane; 3],
+    reference: &[(&[i32], usize); 3],
+    vis_w: u32,
+    vis_h: u32,
+    r: u32,
+    c: u32,
+    mi_size: u8,
+    mv: [i32; 2],
+    mi_cols: u32,
+    mi_rows: u32,
+    bit_depth: u32,
+    scratch: &mut Plane,
+) -> u64 {
+    use crate::partition::{NUM_8X8_BLOCKS_HIGH_LOOKUP, NUM_8X8_BLOCKS_WIDE_LOOKUP};
+    let region_w = usize::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[mi_size as usize]) * 8;
+    let region_h = usize::from(NUM_8X8_BLOCKS_HIGH_LOOKUP[mi_size as usize]) * 8;
+    let (base_x, base_y) = ((c * 8) as usize, (r * 8) as usize);
+    let (samples, stride) = reference[0];
+    let refs = RefPlanes {
+        list: [
+            Some(RefPlane {
+                samples,
+                stride,
+                ref_frame_width: vis_w as i32,
+                ref_frame_height: vis_h as i32,
+                bands: None,
+            }),
+            None,
+        ],
+    };
+    let grid = BlockGrid {
+        mi_row: r as i32,
+        mi_col: c as i32,
+        mi_rows: mi_rows as i32,
+        mi_cols: mi_cols as i32,
+        mi_size,
+    };
+    let geom = ScaleGeom {
+        ref_frame_width: vis_w as i32,
+        ref_frame_height: vis_h as i32,
+        frame_width: vis_w as i32,
+        frame_height: vis_h as i32,
+        subsampling_x: false,
+        subsampling_y: false,
+    };
+    let args = InterPredArgs {
+        plane: 0,
+        x: base_x as i32,
+        y: base_y as i32,
+        w: region_w,
+        h: region_h,
+        block_idx: 0,
+        interp_filter: 0,
+        bit_depth,
+        is_compound: false,
+    };
+    predict_inter(
+        scratch,
+        &args,
+        &grid,
+        &geom,
+        &[[mv; 4], [[0i32; 2]; 4]],
+        &refs,
+        false,
+        false,
+    );
+    let w = scratch.width();
+    let x_end = (base_x + region_w).min((mi_cols * 8) as usize);
+    let y_end = (base_y + region_h).min((mi_rows * 8) as usize);
+    let (t, p) = (targets[0].samples(), scratch.samples());
+    let mut sad = 0u64;
+    for y in base_y..y_end {
+        let row = y * w;
+        let mut s = 0u32;
+        for (&a, &b) in t[row + base_x..row + x_end]
+            .iter()
+            .zip(&p[row + base_x..row + x_end])
+        {
+            s += u32::from(a.abs_diff(b));
+        }
+        sad += u64::from(s);
+    }
+    sad
+}
+
+/// Whether the best candidate so far codes no coefficient at all.
+fn all_zero_here(best: &Option<(u64, u32, Vec<LeafTokenBlock>, bool, bool)>) -> bool {
+    best.as_ref().is_some_and(|b| b.3)
 }
 
 /// One quantized transform block of an inter leaf: `(plane, start_x,
@@ -3518,6 +4094,40 @@ fn select_inter_leaf_tx(
     segment_id: usize,
     rdoq: Option<&crate::rdoq::RdoqModel>,
 ) -> (u32, Vec<LeafTokenBlock>, bool) {
+    let (tx, blocks, all_zero, _) = select_inter_leaf_tx_rd(
+        targets, work, r, c, mi_size, mi_cols, mi_rows, ssx, ssy, bit_depth, seg, quant,
+        segment_id, rdoq, None,
+    );
+    (tx, blocks, all_zero)
+}
+
+/// [`select_inter_leaf_tx`] with a choice of cost. `rd == None` is
+/// the non-zero-token count above. `rd == Some( search )` walks the
+/// sizes as the [`TxSearch`] says and costs every candidate
+/// as distortion plus `lambda` times estimated token bits
+/// ([`crate::rdoq::block_rd`]) — a large transform that smears a
+/// localised residual over coefficients the quantiser then drops pays
+/// for the error it leaves — and additionally reports whether leaving
+/// the whole residual uncoded costs no more than the winner (`true` in
+/// the fourth slot: the caller elects `skip`).
+#[allow(clippy::too_many_arguments)]
+fn select_inter_leaf_tx_rd(
+    targets: &[Plane; 3],
+    work: &[Plane; 3],
+    r: u32,
+    c: u32,
+    mi_size: u8,
+    mi_cols: u32,
+    mi_rows: u32,
+    ssx: bool,
+    ssy: bool,
+    bit_depth: u32,
+    seg: &SegmentationParams,
+    quant: &QuantizationParams,
+    segment_id: usize,
+    rdoq: Option<&crate::rdoq::RdoqModel>,
+    rd: Option<TxSearch>,
+) -> (u32, Vec<LeafTokenBlock>, bool, bool) {
     use crate::partition::NUM_8X8_BLOCKS_WIDE_LOOKUP;
     use crate::residual::MAX_TXSIZE_LOOKUP;
 
@@ -3525,11 +4135,12 @@ fn select_inter_leaf_tx(
     let num8x8 = u32::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[mi_size as usize]);
     let max_tx = MAX_TXSIZE_LOOKUP[mi_size as usize];
 
-    let mut best: Option<(u64, u32, Vec<LeafTokenBlock>, bool)> = None;
+    let mut best: Option<(u64, u32, Vec<LeafTokenBlock>, bool, bool)> = None;
     // Larger candidates first so a cost tie keeps the larger transform
     // (fewer coded blocks, fewer per-block overheads).
     for cand in (0..=max_tx).rev() {
         let mut cost = 0u64;
+        let mut uncoded = 0u64;
         let mut blocks: Vec<LeafTokenBlock> = Vec::new();
         let mut all_zero = true;
         // The §6.4.21 loop is keyed by `plane` and indexes the planes /
@@ -3559,16 +4170,23 @@ fn select_inter_leaf_tx(
                     if sx < maxx && sy < maxy {
                         let n0u = n0 as usize;
                         let mut block = vec![0i64; n0u * n0u];
-                        for i in 0..n0u {
-                            for j in 0..n0u {
-                                let t = targets[plane].get(sx as usize + j, sy as usize + i);
-                                let p = work[plane].get(sx as usize + j, sy as usize + i);
-                                block[i * n0u + j] = i64::from(t) - i64::from(p);
+                        let pw = targets[plane].width();
+                        let (ts, ps) = (targets[plane].samples(), work[plane].samples());
+                        for (i, out) in block.chunks_exact_mut(n0u).enumerate() {
+                            let at = (sy as usize + i) * pw + sx as usize;
+                            for ((o, &t), &p) in
+                                out.iter_mut().zip(&ts[at..at + n0u]).zip(&ps[at..at + n0u])
+                            {
+                                *o = i64::from(t) - i64::from(p);
                             }
                         }
                         // §6.4.25: inter blocks are DCT_DCT at every size.
-                        crate::fwd_transform::forward_dct_2d(&mut block, tx_sz + 2);
-                        let orig = rdoq.map(|_| block.clone());
+                        if rd.is_some() {
+                            crate::fwd_transform::forward_dct_2d_folded(&mut block, tx_sz + 2);
+                        } else {
+                            crate::fwd_transform::forward_dct_2d(&mut block, tx_sz + 2);
+                        }
+                        let orig = (rdoq.is_some() || rd.is_some()).then(|| block.clone());
                         crate::fwd_transform::quantize_block_tx(
                             &mut block, dc_q, ac_q, tx_sz, bit_depth,
                         );
@@ -3589,7 +4207,13 @@ fn select_inter_leaf_tx(
                         }
                         let nonzero = block.iter().filter(|&&v| v != 0).count() as u64;
                         all_zero &= nonzero == 0;
-                        cost += nonzero + 1;
+                        if let (true, Some(orig)) = (rd.is_some(), orig.as_deref()) {
+                            let b = crate::rdoq::block_rd(orig, &block, plane, tx_sz, dc_q, ac_q);
+                            cost += b.coded + b.rate;
+                            uncoded += b.zeroed;
+                        } else {
+                            cost += nonzero + 1;
+                        }
                         blocks.push((plane, sx, sy, tx_sz, block));
                     }
                     sx += n0;
@@ -3602,11 +4226,31 @@ fn select_inter_leaf_tx(
             Some((bc, ..)) => cost < *bc,
         };
         if better {
-            best = Some((cost, cand, blocks, all_zero));
+            best = Some((
+                cost,
+                cand,
+                blocks,
+                all_zero,
+                rd.is_some() && uncoded <= cost,
+            ));
+        }
+        // Rate-distortion mode stops descending once the residual
+        // quantises away entirely at this size (nothing smaller can
+        // cost less than nothing), and — unless every size is to be
+        // tried — once a smaller size has cost more than the best so
+        // far (the cost is close to unimodal in the size: energy
+        // compaction falls off faster than the localisation gain
+        // grows) or the two largest have been tried.
+        if let Some(search) = rd
+            && (all_zero_here(&best)
+                || (!better && search != TxSearch::All)
+                || (search == TxSearch::TwoLargest && cand + 1 == max_tx))
+        {
+            break;
         }
     }
-    let (_, tx, blocks, all_zero) = best.expect("at least one tx candidate");
-    (tx, blocks, all_zero)
+    let (_, tx, blocks, all_zero, cheaper_uncoded) = best.expect("at least one tx candidate");
+    (tx, blocks, all_zero, cheaper_uncoded)
 }
 
 /// §6.4.16 `interp_filter` election for one `>= BLOCK_8X8` leaf whose
@@ -4153,6 +4797,184 @@ pub(crate) struct InterEncodeOpts<'a> {
     /// `None` codes against the §10.5 defaults with no forward updates
     /// (the historical output).
     pub entropy: Option<&'a EntropyOpts<'a>>,
+    /// Encoder search effort ([`EncTuning`]); the default is the
+    /// exhaustive search every batch entry codes with.
+    pub tuning: EncTuning,
+    /// Decision store of this frame ([`InterReplay`]): the first encode
+    /// fills it, and any further encode of the same frame (the
+    /// loop-filter header re-assembly) rewrites the stored decisions
+    /// instead of searching again.
+    pub replay: Option<&'a InterReplay>,
+}
+
+/// How hard the lossy inter encoder searches. Every setting produces a
+/// conforming stream whose decode equals the encoder's reconstruction;
+/// they trade encode time against bytes at a given quality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EncTuning {
+    /// Integer motion search: `false` scans every vector of the
+    /// `±PFRAME_SEARCH_RANGE` window per block; `true` runs the
+    /// predictor-centred pattern search of [`crate::motion_search`]
+    /// over `±pattern_range`.
+    pub pattern_search: bool,
+    /// Largest full-pel vector component of the pattern search.
+    pub pattern_range: i32,
+    /// §8.8 loop-filter parameter election.
+    pub lf: LfSearch,
+    /// Transform-size election of the rate-aware path.
+    pub tx_search: TxSearch,
+    /// Probe below-8x8 splits (per-quadrant vectors).
+    pub sub8x8: bool,
+    /// Code `interpolation_filter = SWITCHABLE` and elect the kernel
+    /// per leaf; `false` codes `EIGHTTAP` on every block.
+    pub interp_election: bool,
+    /// Keyframe quantizer as a fraction `(num, den)` of the inter
+    /// frames' `base_q_idx`.
+    pub key_q_scale: (u32, u32),
+    /// Plan keyframes with [`plan_keyframe_tree_rd`] instead of the
+    /// quadrant-mean rule of [`plan_keyframe_tree`].
+    pub intra_rd: bool,
+    /// Worker threads (`<= 1` is serial). Output never depends on it.
+    pub threads: usize,
+    /// §6.2.13 `tile_cols_log2`; `None` chooses by width
+    /// ([`auto_tile_cols_log2`]).
+    pub tile_cols_log2: Option<u8>,
+}
+
+/// The §6.2.13 `tile_cols_log2` bounds for a frame `width` pixels
+/// wide: tile columns are at most 64 and at least 4 superblocks wide.
+pub(crate) fn tile_cols_log2_bounds(width: u32) -> (u8, u8) {
+    let sb_cols = width.div_ceil(64);
+    let mut min = 0u8;
+    while (64u32 << min) < sb_cols {
+        min += 1;
+    }
+    let mut max = 1u8;
+    while (sb_cols >> max) >= 4 {
+        max += 1;
+    }
+    (min, max - 1)
+}
+
+/// Tile columns by frame width: as many as keep every column at least
+/// six superblocks (384 pixels) wide — one below 768 pixels, two at
+/// 1280, four at 1920, eight at 3840. Tile columns are what the
+/// encoder's (and a decoder's) threads work on side by side; each one
+/// restarts the entropy contexts and confines motion-vector
+/// prediction, which is why narrow frames keep a single column.
+pub(crate) fn auto_tile_cols_log2(width: u32) -> u8 {
+    let sb_cols = width.div_ceil(64);
+    let (min, max) = tile_cols_log2_bounds(width);
+    let mut k = min;
+    while k < max && (sb_cols >> (k + 1)) >= 6 {
+        k += 1;
+    }
+    k
+}
+
+/// Which transform sizes a leaf's rate-distortion election tries,
+/// from the largest its block size allows downward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxSearch {
+    /// The two largest.
+    TwoLargest,
+    /// Downward until a size costs more than the best so far.
+    Descent,
+    /// Every size.
+    All,
+}
+
+/// The loop-filter parameter election a frame runs (every probe is a
+/// full §8.8 pass over a copy of the reconstruction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LfSearch {
+    /// Every level 1..=63, every sharpness at the winner, then the six
+    /// §6.2.8 delta axes by coordinate descent.
+    Exhaustive,
+    /// [`LfSearch::Level`] stopped at a step of four levels (seven
+    /// passes).
+    CoarseLevel,
+    /// A bracketing descent over the level (the error is close to
+    /// unimodal in it), sharpness and deltas left at their persistent
+    /// values.
+    Level,
+    /// [`LfSearch::Level`], then the delta axes.
+    LevelAndDeltas,
+}
+
+impl Default for EncTuning {
+    fn default() -> Self {
+        Self::EXHAUSTIVE
+    }
+}
+
+impl EncTuning {
+    /// The exhaustive search (the bytes of every batch entry).
+    pub const EXHAUSTIVE: Self = Self {
+        pattern_search: false,
+        pattern_range: PFRAME_SEARCH_RANGE,
+        lf: LfSearch::Exhaustive,
+        tx_search: TxSearch::All,
+        sub8x8: true,
+        interp_election: true,
+        key_q_scale: (1, 1),
+        intra_rd: false,
+        threads: 1,
+        tile_cols_log2: Some(0),
+    };
+
+    /// The keyframe `base_q_idx` for inter frames coded at `q`.
+    pub fn key_q(&self, q: u8) -> u8 {
+        let (n, d) = self.key_q_scale;
+        (u32::from(q) * n / d).clamp(1, 255) as u8
+    }
+
+    /// The tuning of an `effort` level (see
+    /// [`crate::Vp9EncoderOptions::effort`]); levels above the ladder
+    /// are the exhaustive search.
+    pub fn for_effort(effort: u32) -> Self {
+        let base = Self {
+            pattern_search: true,
+            pattern_range: 64,
+            lf: LfSearch::Level,
+            tx_search: TxSearch::Descent,
+            sub8x8: true,
+            interp_election: true,
+            key_q_scale: (3, 4),
+            intra_rd: true,
+            threads: 1,
+            tile_cols_log2: None,
+        };
+        match effort {
+            0 => Self {
+                lf: LfSearch::CoarseLevel,
+                tx_search: TxSearch::TwoLargest,
+                sub8x8: false,
+                interp_election: false,
+                ..base
+            },
+            1 => base,
+            _ => Self {
+                lf: LfSearch::LevelAndDeltas,
+                tx_search: TxSearch::All,
+                ..base
+            },
+        }
+    }
+}
+
+/// The decisions and products of one inter frame encode, kept so the
+/// frame can be re-assembled under a header that differs only in
+/// fields no decision depends on (§6.2.8 loop-filter level, sharpness
+/// and deltas).
+#[derive(Default)]
+pub(crate) struct InterReplay(std::cell::RefCell<Option<InterReplayData>>);
+
+struct InterReplayData {
+    partitions: InterPartitionMap,
+    leaves: std::collections::HashMap<(u32, u32), crate::frame_writer::InterTreeLeaf>,
+    tokens: std::collections::HashMap<(usize, u32, u32), Vec<i64>>,
+    recon: ReconState,
 }
 
 /// Round-455 entropy options of one frame encode: the loaded
@@ -4345,7 +5167,104 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
         .filter(|e| e.rdoq)
         .map(|e| crate::rdoq::RdoqModel::new(&e.base.coef_probs, bit_depth));
 
-    let (partitions, _hints, sub_hints) = plan_inter_partitions(
+    // A frame already encoded once: rewrite its stored decisions under
+    // this header (only §6.2.8 fields may differ — nothing a decision
+    // or the reconstruction depends on).
+    let replay = opts.replay.filter(|_| seg_election.is_none());
+    if let Some(store) = replay
+        && let Some(data) = store.0.borrow().as_ref()
+    {
+        let alt = altref.or(golden);
+        let compound_ok =
+            alt.is_some() && sign_bias[1] == sign_bias[2] && sign_bias[3] != sign_bias[1];
+        let reference_mode = if compound_ok {
+            crate::compressed::ReferenceMode::ReferenceModeSelect
+        } else {
+            crate::compressed::ReferenceMode::SingleReference
+        };
+        let tx_mode = crate::compressed::TxMode::TxModeSelect;
+        let plan = InterFrameTreePlan {
+            tx_mode,
+            reference_mode,
+            partitions: data.partitions.clone(),
+            prev_segment_ids: None,
+            prev_frame_mvs_absent: !hdr.error_resilient_mode && prev_frame_mvs.is_none(),
+            prev_frame_mvs: prev_frame_mvs.cloned(),
+        };
+        let mut stored_planner: Box<InterTreePlanner<'_>> =
+            Box::new(|r: u32, c: u32, _subsize: u8, _state| -> InterTreeLeaf {
+                *data
+                    .leaves
+                    .get(&(r, c))
+                    .expect("the first encode planned this leaf")
+            });
+        let mut stored_coeffs: Box<FrameCoefSource<'_>> = Box::new(
+            |_mi_r: u32, _mi_c: u32, plane: usize, sx: u32, sy: u32, _b: usize| -> Vec<i64> {
+                data.tokens
+                    .get(&(plane, sx, sy))
+                    .cloned()
+                    .expect("the first encode coded this block")
+            },
+        );
+        let gates = crate::entropy_model::ForwardGates {
+            frame_is_intra: false,
+            tx_mode,
+            reference_mode,
+            interp_filter_switchable: hdr.interpolation_filter == crate::mode_info::SWITCHABLE,
+            allow_high_precision_mv: hdr.allow_high_precision_mv,
+        };
+        let (bytes, state, counts, coding) = assemble_with_entropy(opts.entropy, gates, |fe| {
+            crate::frame_writer::assemble_inter_frame_tree_ctx(
+                hdr,
+                &plan,
+                &mut *stored_planner,
+                &mut *stored_coeffs,
+                Some(fe),
+            )
+        })?;
+        return Ok(EncodedFrame {
+            bytes,
+            recon: data.recon.clone(),
+            state,
+            counts,
+            coding,
+            tx_mode,
+        });
+    }
+
+    // Pattern search: one edge-extended luma grid per reference, and
+    // the SAD price of a motion-vector bit at this frame's quantizer
+    // (about a third of the luma AC step in sample units).
+    let tuning = opts.tuning;
+    let pattern = tuning.pattern_search && search_range > 0;
+    let pattern_lambda =
+        (get_ac_quant(0, &seg, &quant, 0, hdr.color_config.bit_depth) as u32 / 26).max(1);
+    let mk_grid = |planes: &[(&[i32], usize); 3]| {
+        crate::motion_search::RefGrid::new(
+            planes[0].0,
+            planes[0].1,
+            ref_w as usize,
+            ref_h as usize,
+            (mi_cols * 8) as usize,
+            (mi_rows * 8) as usize,
+            tuning.pattern_range as usize,
+        )
+    };
+    let grid_last = pattern.then(|| mk_grid(reference));
+    let grid_golden = if pattern { golden.map(mk_grid) } else { None };
+    let grid_alt = if pattern { altref.map(mk_grid) } else { None };
+    let search_last = grid_last.as_ref().map(|g| crate::motion_search::Search {
+        target: &targets[0],
+        reference: g,
+        range: tuning.pattern_range,
+        lambda: pattern_lambda,
+    });
+    let pattern_plan = search_last.as_ref().map(|s| PatternPlan {
+        search: s,
+        prev: prev_frame_mvs,
+    });
+
+    let (partitions, hints, sub_hints) = plan_inter_partitions_with(
         targets,
         reference,
         ref_w,
@@ -4354,13 +5273,8 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
         mi_rows,
         search_range,
         sub8x8,
+        pattern_plan.as_ref(),
     );
-
-    let work = RefCell::new(ReconState::new(mi_cols, mi_rows, ssx, ssy, bit_depth));
-    let token_cache: RefCell<std::collections::HashMap<(usize, u32, u32), Vec<i64>>> =
-        RefCell::new(std::collections::HashMap::new());
-    let scratch = RefCell::new(Plane::new((mi_cols * 8) as usize, (mi_rows * 8) as usize));
-    let scratch3 = RefCell::new(ReconState::new(mi_cols, mi_rows, ssx, ssy, bit_depth).planes);
 
     // Compound prediction needs a second reference *and* the §6.3.12
     // sign-bias asymmetry (compoundReferenceAllowed). The candidate
@@ -4380,182 +5294,50 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
 
     let tx_mode = crate::compressed::TxMode::TxModeSelect;
     const NEWMV_SAD_MARGIN: u64 = 64;
+    // Pattern-mode candidates arrive priced (SAD + lambda * bits).
+    let new_margin: u64 = if pattern { 0 } else { NEWMV_SAD_MARGIN };
 
-    let mut planner: Box<InterTreePlanner<'_>> =
-        Box::new(|r: u32, c: u32, subsize: u8, state| -> InterTreeLeaf {
-            // Elected sub-8x8 leaves: the §6.4.16 per-cell walk over the
-            // planner's quadrant hints (single-reference LAST).
-            if subsize < crate::residual::BLOCK_8X8 {
-                let hint = *sub_hints
-                    .get(&(r, c))
-                    .expect("sub-8x8 leaf without an elected hint");
-                if let Some(se) = seg_election {
-                    se.record(r, c, subsize, 0, mi_cols, mi_rows);
-                }
-                return plan_sub8x8_leaf(
-                    &hint,
-                    hdr.allow_high_precision_mv,
-                    hdr.interpolation_filter == crate::mode_info::SWITCHABLE,
-                    targets,
-                    reference,
-                    ref_w,
-                    ref_h,
-                    r,
-                    c,
-                    crate::partition::tile_col_bounds(mi_cols, tile_cols_log2, c),
-                    subsize,
-                    mi_cols,
-                    mi_rows,
-                    ssx,
-                    ssy,
-                    bit_depth,
-                    &seg,
-                    &quant,
-                    &sign_bias,
-                    state,
-                    prev_src,
-                    &mut work.borrow_mut(),
-                    &mut token_cache.borrow_mut(),
-                    rdoq_model.as_ref(),
-                );
-            }
-            let max_tx = MAX_TXSIZE_LOOKUP[subsize as usize];
-            let num8x8 = u32::from(crate::partition::NUM_8X8_BLOCKS_WIDE_LOOKUP[subsize as usize]);
-            // §6.4.4 / §6.5: the candidate scans clamp their column
-            // window to the leaf's tile (identity on single-tile
-            // frames).
-            let (tile_cs, tile_ce) = crate::partition::tile_col_bounds(mi_cols, tile_cols_log2, c);
+    // One **pass** plans (and reconstructs) the leaves of one tile
+    // column — or of the whole frame — by driving the frame assembler
+    // with the real planner inside `tile` and a placeholder leaf
+    // everywhere else. §6.4.4 / §6.5 confine a leaf's candidate scan
+    // and contexts to its own tile, and inter prediction reads only
+    // the reference frames, so a tile's decisions and reconstruction
+    // do not depend on any other tile: the per-tile passes can run on
+    // separate threads and their products are merged afterwards,
+    // byte-identical to the whole-frame pass.
+    let run_pass = |tile: Option<(u32, u32)>,
+                    seg_election: Option<&SegElection<'_>>,
+                    driver: &crate::frame_writer::FrameEntropy<'_>|
+     -> Result<InterPass, Error> {
+        let work = RefCell::new(ReconState::new(mi_cols, mi_rows, ssx, ssy, bit_depth));
+        let token_cache: RefCell<std::collections::HashMap<(usize, u32, u32), Vec<i64>>> =
+            RefCell::new(std::collections::HashMap::new());
+        let scratch = RefCell::new(Plane::new((mi_cols * 8) as usize, (mi_rows * 8) as usize));
+        let scratch3 = RefCell::new(ReconState::new(mi_cols, mi_rows, ssx, ssy, bit_depth).planes);
 
-            // §6.2.11 segmentation election: the leaf's activity class
-            // (the SEG_LVL_ALT_Q / SEG_LVL_ALT_L segments) — sub-8x8
-            // leaves above stay in segment 0.
-            let mut leaf_seg: u8 = match seg_election {
-                Some(se) if se.mode.adaptive_quant() => {
-                    aq_segment_for_leaf(targets, r, c, subsize, mi_cols, mi_rows, bit_depth)
-                }
-                _ => 0,
-            };
-            let static_skip_ok = seg_election.is_some_and(|se| se.mode.static_skip());
-
-            // Evaluate one reference frame: leaf-level ZEROMV error plus
-            // (when profitable) a snapped / sub-pel-refined NEWMV
-            // candidate. The §6.5 predictors come from the shared state
-            // with the candidate's own `ref_frame`, exactly as the
-            // writer will derive them.
-            let eval_ref =
-                |ref_frame: i32, planes: &[(&[i32], usize); 3]| -> (u64, Option<([i32; 2], u64)>) {
-                    let ((dy, dx), int_sad, zero_sad) = search_block_mv_wh(
-                        &targets[0],
-                        planes[0].0,
-                        planes[0].1,
-                        ref_w as i32,
-                        ref_h as i32,
-                        (c * 8) as i32,
-                        (r * 8) as i32,
-                        (num8x8 * 8) as i32,
-                        (num8x8 * 8) as i32,
-                        search_range,
-                    );
-                    let int_winner = (dy, dx) != (0, 0) && int_sad + NEWMV_SAD_MARGIN < zero_sad;
-                    let probe = subpel && search_range > 0 && zero_sad > NEWMV_SAD_MARGIN;
-                    if !int_winner && !probe {
-                        return (zero_sad, None);
+        let mut planner: Box<InterTreePlanner<'_>> =
+            Box::new(|r: u32, c: u32, subsize: u8, state| -> InterTreeLeaf {
+                // Elected sub-8x8 leaves: the §6.4.16 per-cell walk over the
+                // planner's quadrant hints (single-reference LAST).
+                if subsize < crate::residual::BLOCK_8X8 {
+                    let hint = *sub_hints
+                        .get(&(r, c))
+                        .expect("sub-8x8 leaf without an elected hint");
+                    if let Some(se) = seg_election {
+                        se.record(r, c, subsize, 0, mi_cols, mi_rows);
                     }
-                    let geom = MvRefGeometry {
-                        mi_row: r as i32,
-                        mi_col: c as i32,
-                        mi_rows: mi_rows as i32,
-                        mi_cols: mi_cols as i32,
-                        mi_size: subsize as usize,
-                        mi_col_start: tile_cs as i32,
-                        mi_col_end: tile_ce as i32,
-                    };
-                    let src = FrameStateMvSource::new(state, prev_src);
-                    let mv_refs = geom.find_mv_refs(&src, ref_frame, -1, &sign_bias, use_prev);
-                    let best =
-                        geom.find_best_ref_mvs(mv_refs.ref_list_mv, hdr.allow_high_precision_mv)[0];
-
-                    let mut mv = if int_winner { [8 * dy, 8 * dx] } else { [0, 0] };
-                    let use_hp = hdr.allow_high_precision_mv && use_mv_hp(best);
-                    for (comp, m) in mv.iter_mut().enumerate() {
-                        let d = *m - best[comp];
-                        if d != 0 && !use_hp && (d & 1) != 0 {
-                            // Only even-magnitude differences are codeable
-                            // without the hp bit; nudge by one eighth-pel.
-                            *m -= 1;
-                        }
-                    }
-                    if subpel {
-                        let (refined, refined_sad) = refine_leaf_mv_subpel(
-                            targets,
-                            planes,
-                            ref_w,
-                            ref_h,
-                            r,
-                            c,
-                            subsize,
-                            mv,
-                            use_hp,
-                            mi_cols,
-                            mi_rows,
-                            bit_depth,
-                            &mut scratch.borrow_mut(),
-                        );
-                        if refined != [0, 0] {
-                            (zero_sad, Some((refined, refined_sad)))
-                        } else {
-                            (zero_sad, None)
-                        }
-                    } else if int_winner {
-                        (zero_sad, Some((mv, int_sad)))
-                    } else {
-                        (zero_sad, None)
-                    }
-                };
-
-            // Candidate sweep over the available references (and, when
-            // the sign biases admit it, the compound pair): score =
-            // SAD + the mode's syntax margin; ties keep the earlier
-            // (cheaper-to-code) candidate.
-            let mut choice: ([i32; 2], u8, [[i32; 2]; 2]) =
-                ([LAST_FRAME, NONE_REF_FRAME], ZEROMV, [[0, 0], [0, 0]]);
-            {
-                let (l_zero, l_new) = eval_ref(LAST_FRAME, reference);
-                // Static-content segment: a leaf whose co-located LAST
-                // prediction's quantized residual is all zero codes on
-                // the SEG_LVL_SKIP + SEG_LVL_REF_FRAME segment — the
-                // ordinary path would elect skip = 1 ZEROMV LAST for it
-                // anyway (all-zero tokens), and the segment variant is
-                // strictly cheaper: §6.4.8 / §6.4.13 / §6.4.16 / §6.4.17
-                // then read no skip / is_inter / ref_frame / inter_mode
-                // syntax and §6.4.21 no residual; the block IS the
-                // ZEROMV LAST prediction. (§6.4.16 requires MiSize >=
-                // BLOCK_8X8 on that segment — sub-8x8 leaves returned
-                // above.)
-                let static_elected = static_skip_ok && {
-                    let mut sc = scratch3.borrow_mut();
-                    predict_inter_leaf2(
-                        &mut sc,
+                    return plan_sub8x8_leaf(
+                        &hint,
+                        hdr.allow_high_precision_mv,
+                        hdr.interpolation_filter == crate::mode_info::SWITCHABLE,
+                        targets,
                         reference,
-                        None,
                         ref_w,
                         ref_h,
                         r,
                         c,
-                        subsize,
-                        [[0, 0], [0, 0]],
-                        mi_cols,
-                        mi_rows,
-                        ssx,
-                        ssy,
-                        bit_depth,
-                        0,
-                    );
-                    let (_tx, _blocks, all_zero) = select_inter_leaf_tx(
-                        targets,
-                        &sc,
-                        r,
-                        c,
+                        crate::partition::tile_col_bounds(mi_cols, tile_cols_log2, c),
                         subsize,
                         mi_cols,
                         mi_rows,
@@ -4564,152 +5346,50 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                         bit_depth,
                         &seg,
                         &quant,
-                        STATIC_SKIP_SEGMENT,
+                        &sign_bias,
+                        state,
+                        prev_src,
+                        &mut work.borrow_mut(),
+                        &mut token_cache.borrow_mut(),
                         rdoq_model.as_ref(),
                     );
-                    all_zero
+                }
+                let max_tx = MAX_TXSIZE_LOOKUP[subsize as usize];
+                let num8x8 =
+                    u32::from(crate::partition::NUM_8X8_BLOCKS_WIDE_LOOKUP[subsize as usize]);
+                // §6.4.4 / §6.5: the candidate scans clamp their column
+                // window to the leaf's tile (identity on single-tile
+                // frames).
+                let (tile_cs, tile_ce) =
+                    crate::partition::tile_col_bounds(mi_cols, tile_cols_log2, c);
+
+                // §6.2.11 segmentation election: the leaf's activity class
+                // (the SEG_LVL_ALT_Q / SEG_LVL_ALT_L segments) — sub-8x8
+                // leaves above stay in segment 0.
+                let mut leaf_seg: u8 = match seg_election {
+                    Some(se) if se.mode.adaptive_quant() => {
+                        aq_segment_for_leaf(targets, r, c, subsize, mi_cols, mi_rows, bit_depth)
+                    }
+                    _ => 0,
                 };
-                if static_elected {
-                    let mut work = work.borrow_mut();
-                    predict_inter_leaf2(
-                        &mut work.planes,
-                        reference,
-                        None,
-                        ref_w,
-                        ref_h,
-                        r,
-                        c,
-                        subsize,
-                        [[0, 0], [0, 0]],
-                        mi_cols,
-                        mi_rows,
-                        ssx,
-                        ssy,
-                        bit_depth,
-                        0,
-                    );
-                    let seg_id = STATIC_SKIP_SEGMENT as u8;
-                    if let Some(se) = seg_election {
-                        se.record(r, c, subsize, seg_id, mi_cols, mi_rows);
-                    }
-                    return InterTreeLeaf {
-                        mi_size: subsize,
-                        tx_size: max_tx,
-                        y_mode: ZEROMV,
-                        interp_filter: 0,
-                        ref_frame: [LAST_FRAME, NONE_REF_FRAME],
-                        mv: [[0, 0], [0, 0]],
-                        skip: true,
-                        segment_id: seg_id,
-                        sub: None,
-                    };
-                }
-                let mut best_score = l_zero;
-                if let Some((mv, sad)) = l_new
-                    && search_range > 0
-                    && sad + NEWMV_SAD_MARGIN < best_score
-                {
-                    best_score = sad + NEWMV_SAD_MARGIN;
-                    choice = ([LAST_FRAME, NONE_REF_FRAME], NEWMV, [mv, [0, 0]]);
-                }
-                let mut g_new_mv: Option<[i32; 2]> = None;
-                if let Some(gplanes) = golden {
-                    let (g_zero, g_new) = eval_ref(crate::mode_info::GOLDEN_FRAME, gplanes);
-                    if g_zero < best_score {
-                        best_score = g_zero;
-                        choice = (
-                            [crate::mode_info::GOLDEN_FRAME, NONE_REF_FRAME],
-                            ZEROMV,
-                            [[0, 0], [0, 0]],
-                        );
-                    }
-                    if let Some((mv, sad)) = g_new {
-                        g_new_mv = Some(mv);
-                        if search_range > 0 && sad + NEWMV_SAD_MARGIN < best_score {
-                            best_score = sad + NEWMV_SAD_MARGIN;
-                            choice = (
-                                [crate::mode_info::GOLDEN_FRAME, NONE_REF_FRAME],
-                                NEWMV,
-                                [mv, [0, 0]],
-                            );
-                        }
-                    }
-                }
-                // A distinct ALTREF slot (the pyramid's hidden alt-ref)
-                // is a third single-reference candidate: ZEROMV plus the
-                // searched NEWMV, scored exactly like GOLDEN.
-                let mut a_new_mv: Option<[i32; 2]> = None;
-                if let Some(aplanes) = altref {
-                    let (a_zero, a_new) = eval_ref(crate::mode_info::ALTREF_FRAME, aplanes);
-                    if a_zero < best_score {
-                        best_score = a_zero;
-                        choice = (
-                            [crate::mode_info::ALTREF_FRAME, NONE_REF_FRAME],
-                            ZEROMV,
-                            [[0, 0], [0, 0]],
-                        );
-                    }
-                    if let Some((mv, sad)) = a_new {
-                        a_new_mv = Some(mv);
-                        if search_range > 0 && sad + NEWMV_SAD_MARGIN < best_score {
-                            best_score = sad + NEWMV_SAD_MARGIN;
-                            choice = (
-                                [crate::mode_info::ALTREF_FRAME, NONE_REF_FRAME],
-                                NEWMV,
-                                [mv, [0, 0]],
-                            );
-                        }
-                    }
-                }
-                // Compound (LAST + ALTREF) candidates — the §8.5.2
-                // Round2( p0 + p1, 1 ) average of both references
-                // (ALTREF resolves to the same slot as GOLDEN in the
-                // two-slot sequence layout, to the hidden alt-ref in
-                // the pyramid). ZEROMV averages the co-located blocks;
-                // NEWMV pairs the per-reference winners, each re-snapped
-                // against its own list's §6.5.12 BestMv.
-                if compound_ok {
-                    let gplanes = alt_planes.expect("compound requires altref planes");
-                    let comp_pair = [LAST_FRAME, crate::mode_info::ALTREF_FRAME];
-                    let comp_sad = |mvs: [[i32; 2]; 2]| -> u64 {
-                        let mut sc = scratch3.borrow_mut();
-                        predict_inter_leaf2(
-                            &mut sc,
-                            reference,
-                            Some(gplanes),
-                            ref_w,
-                            ref_h,
-                            r,
-                            c,
-                            subsize,
-                            mvs,
-                            mi_cols,
-                            mi_rows,
-                            ssx,
-                            ssy,
-                            bit_depth,
-                            0,
-                        );
-                        leaf_luma_sad(targets, &sc, r, c, subsize, mi_cols, mi_rows)
-                    };
-                    let zero_pair = [[0, 0], [0, 0]];
-                    let cz = comp_sad(zero_pair);
-                    // The comp-mode + second-ref syntax is a few bits;
-                    // a token margin keeps ties on the single path.
-                    if cz + 8 < best_score {
-                        best_score = cz + 8;
-                        choice = (comp_pair, ZEROMV, zero_pair);
-                    }
-                    let l_mv = l_new.map(|(mv, _)| mv).unwrap_or([0, 0]);
-                    let a_mv = if altref.is_some() {
-                        a_new_mv.unwrap_or([0, 0])
-                    } else {
-                        g_new_mv.unwrap_or([0, 0])
-                    };
-                    if search_range > 0 && (l_mv != [0, 0] || a_mv != [0, 0]) {
-                        // Re-snap the ALTREF-list vector against the
-                        // ALTREF predictors (its parity gate may differ
-                        // from GOLDEN's).
+                let static_skip_ok = seg_election.is_some_and(|se| se.mode.static_skip());
+
+                // Evaluate one reference frame: leaf-level ZEROMV error plus
+                // (when profitable) a snapped / sub-pel-refined NEWMV
+                // candidate. The §6.5 predictors come from the shared state
+                // with the candidate's own `ref_frame`, exactly as the
+                // writer will derive them.
+                let eval_ref = |ref_frame: i32,
+                                planes: &[(&[i32], usize); 3],
+                                grid: Option<&crate::motion_search::RefGrid>|
+                 -> (u64, Option<([i32; 2], u64)>) {
+                    if let Some(g) = grid {
+                        // Pattern mode: every codeable motion candidate of
+                        // this reference is costed as SAD + lambda * bits —
+                        // ZEROMV, the two §6.5 predictors (NEARESTMV /
+                        // NEARMV carry no vector bits), and a searched,
+                        // sub-pel-refined NEWMV priced by its difference
+                        // from the predictor it will be coded against.
                         let geom = MvRefGeometry {
                             mi_row: r as i32,
                             mi_col: c as i32,
@@ -4720,184 +5400,538 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                             mi_col_end: tile_ce as i32,
                         };
                         let src = FrameStateMvSource::new(state, prev_src);
-                        let mv_refs = geom.find_mv_refs(
-                            &src,
-                            crate::mode_info::ALTREF_FRAME,
-                            -1,
-                            &sign_bias,
-                            use_prev,
+                        let mv_refs = geom.find_mv_refs(&src, ref_frame, -1, &sign_bias, use_prev);
+                        let preds = geom
+                            .find_best_ref_mvs(mv_refs.ref_list_mv, hdr.allow_high_precision_mv);
+                        let (nearest, near) = (preds[0], preds[1]);
+                        let full = |m: [i32; 2]| ((m[0] + 4) >> 3, (m[1] + 4) >> 3);
+                        let hint = hints.get(&(r, c)).copied().unwrap_or((0, 0));
+                        let px = (num8x8 * 8) as usize;
+                        let ((dy, dx), int_sad, zero_sad) = crate::motion_search::Search {
+                            target: &targets[0],
+                            reference: g,
+                            range: tuning.pattern_range,
+                            lambda: pattern_lambda,
+                        }
+                        .block(
+                            (c * 8) as i32,
+                            (r * 8) as i32,
+                            px,
+                            px,
+                            &[hint, full(nearest), full(near)],
+                            full(nearest),
                         );
-                        let best_a = geom
+                        let lam = u64::from(pattern_lambda);
+                        let ref_bits: u64 = if ref_frame == LAST_FRAME { 0 } else { 2 };
+                        let zero_cost = zero_sad + lam * (1 + ref_bits);
+                        let area = (px * px) as u64;
+                        if 2 * zero_sad <= area {
+                            // The co-located block already matches to half
+                            // a grey level per sample.
+                            return (zero_cost, None);
+                        }
+                        let mut best: Option<([i32; 2], u64)> = None;
+                        let mut consider = |mv: [i32; 2], cost: u64| {
+                            if mv != [0, 0] && best.is_none_or(|b| cost < b.1) {
+                                best = Some((mv, cost));
+                            }
+                        };
+                        let sad_of = |mv: [i32; 2]| {
+                            leaf_mv_sad(
+                                targets,
+                                planes,
+                                ref_w,
+                                ref_h,
+                                r,
+                                c,
+                                subsize,
+                                mv,
+                                mi_cols,
+                                mi_rows,
+                                bit_depth,
+                                &mut scratch.borrow_mut(),
+                            )
+                        };
+                        let mut pred_sad = u64::MAX;
+                        if nearest != [0, 0] {
+                            pred_sad = sad_of(nearest);
+                            consider(nearest, pred_sad + lam * (1 + ref_bits));
+                        }
+                        if near != [0, 0] && near != nearest {
+                            let s = sad_of(near);
+                            pred_sad = pred_sad.min(s);
+                            consider(near, s + lam * (3 + ref_bits));
+                        }
+                        // A predictor within the quantizer's reach needs no
+                        // search of its own.
+                        if pred_sad > area * (lam / 2).max(1) {
+                            let use_hp = hdr.allow_high_precision_mv && use_mv_hp(nearest);
+                            let mut mv = [8 * dy, 8 * dx];
+                            for (comp, m) in mv.iter_mut().enumerate() {
+                                let d = *m - nearest[comp];
+                                if d != 0 && !use_hp && (d & 1) != 0 {
+                                    *m -= 1;
+                                }
+                            }
+                            let (refined, refined_sad) = if subpel {
+                                refine_leaf_mv_subpel(
+                                    targets,
+                                    planes,
+                                    ref_w,
+                                    ref_h,
+                                    r,
+                                    c,
+                                    subsize,
+                                    mv,
+                                    use_hp,
+                                    mi_cols,
+                                    mi_rows,
+                                    bit_depth,
+                                    &mut scratch.borrow_mut(),
+                                )
+                            } else {
+                                (mv, int_sad)
+                            };
+                            let bits = 3
+                                + ref_bits
+                                + u64::from(crate::motion_search::mvd_component_bits(
+                                    refined[0] - nearest[0],
+                                ))
+                                + u64::from(crate::motion_search::mvd_component_bits(
+                                    refined[1] - nearest[1],
+                                ));
+                            consider(refined, refined_sad + lam * bits);
+                        }
+                        return (zero_cost, best);
+                    }
+                    let ((dy, dx), int_sad, zero_sad) = {
+                        search_block_mv_wh(
+                            &targets[0],
+                            planes[0].0,
+                            planes[0].1,
+                            ref_w as i32,
+                            ref_h as i32,
+                            (c * 8) as i32,
+                            (r * 8) as i32,
+                            (num8x8 * 8) as i32,
+                            (num8x8 * 8) as i32,
+                            search_range,
+                        )
+                    };
+                    {
+                        let int_winner =
+                            (dy, dx) != (0, 0) && int_sad + NEWMV_SAD_MARGIN < zero_sad;
+                        let probe = subpel && search_range > 0 && zero_sad > NEWMV_SAD_MARGIN;
+                        if !int_winner && !probe {
+                            return (zero_sad, None);
+                        }
+                        let geom = MvRefGeometry {
+                            mi_row: r as i32,
+                            mi_col: c as i32,
+                            mi_rows: mi_rows as i32,
+                            mi_cols: mi_cols as i32,
+                            mi_size: subsize as usize,
+                            mi_col_start: tile_cs as i32,
+                            mi_col_end: tile_ce as i32,
+                        };
+                        let src = FrameStateMvSource::new(state, prev_src);
+                        let mv_refs = geom.find_mv_refs(&src, ref_frame, -1, &sign_bias, use_prev);
+                        let best = geom
                             .find_best_ref_mvs(mv_refs.ref_list_mv, hdr.allow_high_precision_mv)[0];
-                        let use_hp_a = hdr.allow_high_precision_mv && use_mv_hp(best_a);
-                        let mut a_mv = a_mv;
-                        for (comp, m) in a_mv.iter_mut().enumerate() {
-                            let d = *m - best_a[comp];
-                            if d != 0 && !use_hp_a && (d & 1) != 0 {
+
+                        let mut mv = if int_winner { [8 * dy, 8 * dx] } else { [0, 0] };
+                        let use_hp = hdr.allow_high_precision_mv && use_mv_hp(best);
+                        for (comp, m) in mv.iter_mut().enumerate() {
+                            let d = *m - best[comp];
+                            if d != 0 && !use_hp && (d & 1) != 0 {
+                                // Only even-magnitude differences are codeable
+                                // without the hp bit; nudge by one eighth-pel.
                                 *m -= 1;
                             }
                         }
-                        let pair = [l_mv, a_mv];
-                        let cn = comp_sad(pair);
-                        if cn + 2 * NEWMV_SAD_MARGIN < best_score {
-                            choice = (comp_pair, NEWMV, pair);
+                        if subpel {
+                            let (refined, refined_sad) = refine_leaf_mv_subpel(
+                                targets,
+                                planes,
+                                ref_w,
+                                ref_h,
+                                r,
+                                c,
+                                subsize,
+                                mv,
+                                use_hp,
+                                mi_cols,
+                                mi_rows,
+                                bit_depth,
+                                &mut scratch.borrow_mut(),
+                            );
+                            if refined != [0, 0] {
+                                (zero_sad, Some((refined, refined_sad)))
+                            } else {
+                                (zero_sad, None)
+                            }
+                        } else if int_winner {
+                            (zero_sad, Some((mv, int_sad)))
+                        } else {
+                            (zero_sad, None)
+                        }
+                    }
+                };
+
+                // Candidate sweep over the available references (and, when
+                // the sign biases admit it, the compound pair): score =
+                // SAD + the mode's syntax margin; ties keep the earlier
+                // (cheaper-to-code) candidate.
+                let mut choice: ([i32; 2], u8, [[i32; 2]; 2]) =
+                    ([LAST_FRAME, NONE_REF_FRAME], ZEROMV, [[0, 0], [0, 0]]);
+                {
+                    let (l_zero, l_new) = eval_ref(LAST_FRAME, reference, grid_last.as_ref());
+                    // Static-content segment: a leaf whose co-located LAST
+                    // prediction's quantized residual is all zero codes on
+                    // the SEG_LVL_SKIP + SEG_LVL_REF_FRAME segment — the
+                    // ordinary path would elect skip = 1 ZEROMV LAST for it
+                    // anyway (all-zero tokens), and the segment variant is
+                    // strictly cheaper: §6.4.8 / §6.4.13 / §6.4.16 / §6.4.17
+                    // then read no skip / is_inter / ref_frame / inter_mode
+                    // syntax and §6.4.21 no residual; the block IS the
+                    // ZEROMV LAST prediction. (§6.4.16 requires MiSize >=
+                    // BLOCK_8X8 on that segment — sub-8x8 leaves returned
+                    // above.)
+                    let static_elected = static_skip_ok && {
+                        let mut sc = scratch3.borrow_mut();
+                        predict_inter_leaf2(
+                            &mut sc,
+                            reference,
+                            None,
+                            ref_w,
+                            ref_h,
+                            r,
+                            c,
+                            subsize,
+                            [[0, 0], [0, 0]],
+                            mi_cols,
+                            mi_rows,
+                            ssx,
+                            ssy,
+                            bit_depth,
+                            0,
+                        );
+                        let (_tx, _blocks, all_zero) = select_inter_leaf_tx(
+                            targets,
+                            &sc,
+                            r,
+                            c,
+                            subsize,
+                            mi_cols,
+                            mi_rows,
+                            ssx,
+                            ssy,
+                            bit_depth,
+                            &seg,
+                            &quant,
+                            STATIC_SKIP_SEGMENT,
+                            rdoq_model.as_ref(),
+                        );
+                        all_zero
+                    };
+                    if static_elected {
+                        let mut work = work.borrow_mut();
+                        predict_inter_leaf2(
+                            &mut work.planes,
+                            reference,
+                            None,
+                            ref_w,
+                            ref_h,
+                            r,
+                            c,
+                            subsize,
+                            [[0, 0], [0, 0]],
+                            mi_cols,
+                            mi_rows,
+                            ssx,
+                            ssy,
+                            bit_depth,
+                            0,
+                        );
+                        let seg_id = STATIC_SKIP_SEGMENT as u8;
+                        if let Some(se) = seg_election {
+                            se.record(r, c, subsize, seg_id, mi_cols, mi_rows);
+                        }
+                        return InterTreeLeaf {
+                            mi_size: subsize,
+                            tx_size: max_tx,
+                            y_mode: ZEROMV,
+                            interp_filter: 0,
+                            ref_frame: [LAST_FRAME, NONE_REF_FRAME],
+                            mv: [[0, 0], [0, 0]],
+                            skip: true,
+                            segment_id: seg_id,
+                            sub: None,
+                        };
+                    }
+                    let mut best_score = l_zero;
+                    if let Some((mv, sad)) = l_new
+                        && search_range > 0
+                        && sad + new_margin < best_score
+                    {
+                        best_score = sad + new_margin;
+                        choice = ([LAST_FRAME, NONE_REF_FRAME], NEWMV, [mv, [0, 0]]);
+                    }
+                    let mut g_new_mv: Option<[i32; 2]> = None;
+                    if let Some(gplanes) = golden {
+                        let (g_zero, g_new) = eval_ref(
+                            crate::mode_info::GOLDEN_FRAME,
+                            gplanes,
+                            grid_golden.as_ref(),
+                        );
+                        if g_zero < best_score {
+                            best_score = g_zero;
+                            choice = (
+                                [crate::mode_info::GOLDEN_FRAME, NONE_REF_FRAME],
+                                ZEROMV,
+                                [[0, 0], [0, 0]],
+                            );
+                        }
+                        if let Some((mv, sad)) = g_new {
+                            g_new_mv = Some(mv);
+                            if search_range > 0 && sad + new_margin < best_score {
+                                best_score = sad + new_margin;
+                                choice = (
+                                    [crate::mode_info::GOLDEN_FRAME, NONE_REF_FRAME],
+                                    NEWMV,
+                                    [mv, [0, 0]],
+                                );
+                            }
+                        }
+                    }
+                    // A distinct ALTREF slot (the pyramid's hidden alt-ref)
+                    // is a third single-reference candidate: ZEROMV plus the
+                    // searched NEWMV, scored exactly like GOLDEN.
+                    let mut a_new_mv: Option<[i32; 2]> = None;
+                    if let Some(aplanes) = altref {
+                        let (a_zero, a_new) =
+                            eval_ref(crate::mode_info::ALTREF_FRAME, aplanes, grid_alt.as_ref());
+                        if a_zero < best_score {
+                            best_score = a_zero;
+                            choice = (
+                                [crate::mode_info::ALTREF_FRAME, NONE_REF_FRAME],
+                                ZEROMV,
+                                [[0, 0], [0, 0]],
+                            );
+                        }
+                        if let Some((mv, sad)) = a_new {
+                            a_new_mv = Some(mv);
+                            if search_range > 0 && sad + new_margin < best_score {
+                                best_score = sad + new_margin;
+                                choice = (
+                                    [crate::mode_info::ALTREF_FRAME, NONE_REF_FRAME],
+                                    NEWMV,
+                                    [mv, [0, 0]],
+                                );
+                            }
+                        }
+                    }
+                    // Compound (LAST + ALTREF) candidates — the §8.5.2
+                    // Round2( p0 + p1, 1 ) average of both references
+                    // (ALTREF resolves to the same slot as GOLDEN in the
+                    // two-slot sequence layout, to the hidden alt-ref in
+                    // the pyramid). ZEROMV averages the co-located blocks;
+                    // NEWMV pairs the per-reference winners, each re-snapped
+                    // against its own list's §6.5.12 BestMv.
+                    if compound_ok {
+                        let gplanes = alt_planes.expect("compound requires altref planes");
+                        let comp_pair = [LAST_FRAME, crate::mode_info::ALTREF_FRAME];
+                        let comp_sad = |mvs: [[i32; 2]; 2]| -> u64 {
+                            let mut sc = scratch3.borrow_mut();
+                            predict_inter_leaf2(
+                                &mut sc,
+                                reference,
+                                Some(gplanes),
+                                ref_w,
+                                ref_h,
+                                r,
+                                c,
+                                subsize,
+                                mvs,
+                                mi_cols,
+                                mi_rows,
+                                ssx,
+                                ssy,
+                                bit_depth,
+                                0,
+                            );
+                            leaf_luma_sad(targets, &sc, r, c, subsize, mi_cols, mi_rows)
+                        };
+                        let zero_pair = [[0, 0], [0, 0]];
+                        let cz = comp_sad(zero_pair);
+                        // The comp-mode + second-ref syntax is a few bits;
+                        // a token margin keeps ties on the single path.
+                        if cz + 8 < best_score {
+                            best_score = cz + 8;
+                            choice = (comp_pair, ZEROMV, zero_pair);
+                        }
+                        let l_mv = l_new.map(|(mv, _)| mv).unwrap_or([0, 0]);
+                        let a_mv = if altref.is_some() {
+                            a_new_mv.unwrap_or([0, 0])
+                        } else {
+                            g_new_mv.unwrap_or([0, 0])
+                        };
+                        if search_range > 0 && (l_mv != [0, 0] || a_mv != [0, 0]) {
+                            // Re-snap the ALTREF-list vector against the
+                            // ALTREF predictors (its parity gate may differ
+                            // from GOLDEN's).
+                            let geom = MvRefGeometry {
+                                mi_row: r as i32,
+                                mi_col: c as i32,
+                                mi_rows: mi_rows as i32,
+                                mi_cols: mi_cols as i32,
+                                mi_size: subsize as usize,
+                                mi_col_start: tile_cs as i32,
+                                mi_col_end: tile_ce as i32,
+                            };
+                            let src = FrameStateMvSource::new(state, prev_src);
+                            let mv_refs = geom.find_mv_refs(
+                                &src,
+                                crate::mode_info::ALTREF_FRAME,
+                                -1,
+                                &sign_bias,
+                                use_prev,
+                            );
+                            let best_a = geom.find_best_ref_mvs(
+                                mv_refs.ref_list_mv,
+                                hdr.allow_high_precision_mv,
+                            )[0];
+                            let use_hp_a = hdr.allow_high_precision_mv && use_mv_hp(best_a);
+                            let mut a_mv = a_mv;
+                            for (comp, m) in a_mv.iter_mut().enumerate() {
+                                let d = *m - best_a[comp];
+                                if d != 0 && !use_hp_a && (d & 1) != 0 {
+                                    *m -= 1;
+                                }
+                            }
+                            // The LAST-list vector may be a §6.5 predictor
+                            // other than BestMv (pattern mode): as half of
+                            // a NEWMV pair it is coded against BestMv, so
+                            // it takes the same parity snap.
+                            let mut l_mv = l_mv;
+                            if pattern {
+                                let mv_refs_l =
+                                    geom.find_mv_refs(&src, LAST_FRAME, -1, &sign_bias, use_prev);
+                                let best_l = geom.find_best_ref_mvs(
+                                    mv_refs_l.ref_list_mv,
+                                    hdr.allow_high_precision_mv,
+                                )[0];
+                                let use_hp_l = hdr.allow_high_precision_mv && use_mv_hp(best_l);
+                                for (comp, m) in l_mv.iter_mut().enumerate() {
+                                    let d = *m - best_l[comp];
+                                    if d != 0 && !use_hp_l && (d & 1) != 0 {
+                                        *m -= 1;
+                                    }
+                                }
+                            }
+                            let pair = [l_mv, a_mv];
+                            let cn = comp_sad(pair);
+                            if cn + 2 * NEWMV_SAD_MARGIN < best_score {
+                                choice = (comp_pair, NEWMV, pair);
+                            }
                         }
                     }
                 }
-            }
-            let is_compound = choice.0[1] > crate::mode_info::INTRA_FRAME;
-            // §6.4.16 mode mapping: a NEWMV whose vector(s) equal a §6.5
-            // predictor codes the predictor-referencing mode instead —
-            // NEARESTMV / NEARMV carry **no** §6.4.20 mv-diff bits (the
-            // decoder recovers the MV from the same shared `find_mv_refs`
-            // / `find_best_ref_mvs` scan the writer verifies against).
-            if choice.1 == NEWMV {
-                let geom = MvRefGeometry {
-                    mi_row: r as i32,
-                    mi_col: c as i32,
-                    mi_rows: mi_rows as i32,
-                    mi_cols: mi_cols as i32,
-                    mi_size: subsize as usize,
-                    mi_col_start: tile_cs as i32,
-                    mi_col_end: tile_ce as i32,
-                };
-                let src = FrameStateMvSource::new(state, prev_src);
-                let lists = 1 + usize::from(is_compound);
-                let mut nearest_all = true;
-                let mut near_all = true;
-                for j in 0..lists {
-                    let mv_refs = geom.find_mv_refs(&src, choice.0[j], -1, &sign_bias, use_prev);
-                    let best =
-                        geom.find_best_ref_mvs(mv_refs.ref_list_mv, hdr.allow_high_precision_mv);
-                    nearest_all &= choice.2[j] == best[0];
-                    near_all &= choice.2[j] == best[1];
-                }
-                if nearest_all {
-                    choice.1 = NEARESTMV;
-                } else if near_all {
-                    choice.1 = NEARMV;
-                }
-            }
-            let ref_planes: &[(&[i32], usize); 3] = match choice.0[0] {
-                LAST_FRAME => reference,
-                crate::mode_info::GOLDEN_FRAME => golden.expect("GOLDEN elected only when present"),
-                _ => alt_planes.expect("ALTREF elected only when present"),
-            };
-            let second_planes: Option<&[(&[i32], usize); 3]> = if is_compound {
-                Some(alt_planes.expect("compound requires altref planes"))
-            } else {
-                None
-            };
-
-            // §6.4.16 switchable interpolation filter election (round
-            // 455): under a SWITCHABLE frame filter a leaf with non-zero
-            // motion predicts under all three §8.5.2.4 kernels and keeps
-            // the least full-leaf SSE (ties → EIGHTTAP); zero motion is
-            // kernel-invariant (phase 0 is the identity) and codes
-            // EIGHTTAP.
-            let filt = elect_leaf_interp_filter(
-                hdr,
-                targets,
-                &mut scratch3.borrow_mut(),
-                ref_planes,
-                second_planes,
-                ref_w,
-                ref_h,
-                r,
-                c,
-                subsize,
-                choice.2,
-                is_compound,
-                mi_cols,
-                mi_rows,
-                ssx,
-                ssy,
-                bit_depth,
-            );
-
-            let mut work = work.borrow_mut();
-            predict_inter_leaf2(
-                &mut work.planes,
-                ref_planes,
-                second_planes,
-                ref_w,
-                ref_h,
-                r,
-                c,
-                subsize,
-                choice.2,
-                mi_cols,
-                mi_rows,
-                ssx,
-                ssy,
-                bit_depth,
-                filt,
-            );
-
-            // Per-leaf transform-size election + skip election, then the
-            // decoder-mirror reconstruction replay for non-skip leaves.
-            let (tx, blocks, all_zero) = select_inter_leaf_tx(
-                targets,
-                &work.planes,
-                r,
-                c,
-                subsize,
-                mi_cols,
-                mi_rows,
-                ssx,
-                ssy,
-                bit_depth,
-                &seg,
-                &quant,
-                usize::from(leaf_seg),
-                rdoq_model.as_ref(),
-            );
-            let mut skip = all_zero;
-            let bd8 = hdr.color_config.bit_depth;
-            if !skip {
-                // Prediction-vs-target SSE before coding: the distortion
-                // of electing `skip`.
-                let sse_skip = leaf_sse(
-                    targets,
-                    &work.planes,
-                    r,
-                    c,
-                    subsize,
-                    mi_cols,
-                    mi_rows,
-                    ssx,
-                    ssy,
-                );
-                {
-                    let mut cache = token_cache.borrow_mut();
-                    for (plane, sx, sy, tx_sz, block) in blocks {
-                        let dc_q = get_dc_quant(plane, &seg, &quant, usize::from(leaf_seg), bd8);
-                        let ac_q = get_ac_quant(plane, &seg, &quant, usize::from(leaf_seg), bd8);
-                        reconstruct_block(
-                            &mut work.planes[plane],
-                            sx as usize,
-                            sy as usize,
-                            tx_sz,
-                            &block,
-                            dc_q,
-                            ac_q,
-                            DCT_DCT,
-                            false,
-                            bit_depth,
-                        );
-                        cache.insert((plane, sx, sy), block);
+                let is_compound = choice.0[1] > crate::mode_info::INTRA_FRAME;
+                // §6.4.16 mode mapping: a NEWMV whose vector(s) equal a §6.5
+                // predictor codes the predictor-referencing mode instead —
+                // NEARESTMV / NEARMV carry **no** §6.4.20 mv-diff bits (the
+                // decoder recovers the MV from the same shared `find_mv_refs`
+                // / `find_best_ref_mvs` scan the writer verifies against).
+                if choice.1 == NEWMV {
+                    let geom = MvRefGeometry {
+                        mi_row: r as i32,
+                        mi_col: c as i32,
+                        mi_rows: mi_rows as i32,
+                        mi_cols: mi_cols as i32,
+                        mi_size: subsize as usize,
+                        mi_col_start: tile_cs as i32,
+                        mi_col_end: tile_ce as i32,
+                    };
+                    let src = FrameStateMvSource::new(state, prev_src);
+                    let lists = 1 + usize::from(is_compound);
+                    let mut nearest_all = true;
+                    let mut near_all = true;
+                    for j in 0..lists {
+                        let mv_refs =
+                            geom.find_mv_refs(&src, choice.0[j], -1, &sign_bias, use_prev);
+                        let best = geom
+                            .find_best_ref_mvs(mv_refs.ref_list_mv, hdr.allow_high_precision_mv);
+                        nearest_all &= choice.2[j] == best[0];
+                        near_all &= choice.2[j] == best[1];
+                    }
+                    if nearest_all {
+                        choice.1 = NEARESTMV;
+                    } else if near_all {
+                        choice.1 = NEARMV;
                     }
                 }
-                // Skip-if-no-gain guard: coding the residual must
-                // *strictly* reduce the leaf's SSE, else the bytes are
-                // pure waste — and, chain-wise, a block whose coded
-                // reconstruction is no closer than its prediction would
-                // re-code equivalent noise every frame (the quantized
-                // fixed point is never reached). Electing skip instead
-                // makes the static-content chain monotone: a leaf's
-                // reconstruction only ever changes when it strictly
-                // improves.
-                let sse_coded = leaf_sse(
+                let ref_planes: &[(&[i32], usize); 3] = match choice.0[0] {
+                    LAST_FRAME => reference,
+                    crate::mode_info::GOLDEN_FRAME => {
+                        golden.expect("GOLDEN elected only when present")
+                    }
+                    _ => alt_planes.expect("ALTREF elected only when present"),
+                };
+                let second_planes: Option<&[(&[i32], usize); 3]> = if is_compound {
+                    Some(alt_planes.expect("compound requires altref planes"))
+                } else {
+                    None
+                };
+
+                // §6.4.16 switchable interpolation filter election (round
+                // 455): under a SWITCHABLE frame filter a leaf with non-zero
+                // motion predicts under all three §8.5.2.4 kernels and keeps
+                // the least full-leaf SSE (ties → EIGHTTAP); zero motion is
+                // kernel-invariant (phase 0 is the identity) and codes
+                // EIGHTTAP.
+                let filt = elect_leaf_interp_filter(
+                    hdr,
+                    targets,
+                    &mut scratch3.borrow_mut(),
+                    ref_planes,
+                    second_planes,
+                    ref_w,
+                    ref_h,
+                    r,
+                    c,
+                    subsize,
+                    choice.2,
+                    is_compound,
+                    mi_cols,
+                    mi_rows,
+                    ssx,
+                    ssy,
+                    bit_depth,
+                );
+
+                let mut work = work.borrow_mut();
+                predict_inter_leaf2(
+                    &mut work.planes,
+                    ref_planes,
+                    second_planes,
+                    ref_w,
+                    ref_h,
+                    r,
+                    c,
+                    subsize,
+                    choice.2,
+                    mi_cols,
+                    mi_rows,
+                    ssx,
+                    ssy,
+                    bit_depth,
+                    filt,
+                );
+
+                // Per-leaf transform-size election + skip election, then the
+                // decoder-mirror reconstruction replay for non-skip leaves.
+                let (tx, blocks, all_zero, cheaper_uncoded) = select_inter_leaf_tx_rd(
                     targets,
                     &work.planes,
                     r,
@@ -4907,93 +5941,269 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
                     mi_rows,
                     ssx,
                     ssy,
+                    bit_depth,
+                    &seg,
+                    &quant,
+                    usize::from(leaf_seg),
+                    rdoq_model.as_ref(),
+                    pattern.then_some(tuning.tx_search),
                 );
-                if sse_coded >= sse_skip {
-                    // Revert: restore the pure §8.5.2 prediction (the
-                    // reconstruction overwrote it) and drop the tokens.
-                    token_cache.borrow_mut().retain(|&(p, sx, sy), _| {
-                        !leaf_contains(r, c, subsize, ssx, ssy, p, sx, sy)
-                    });
-                    predict_inter_leaf2(
-                        &mut work.planes,
-                        ref_planes,
-                        second_planes,
-                        ref_w,
-                        ref_h,
+                let mut skip = all_zero || cheaper_uncoded;
+                let bd8 = hdr.color_config.bit_depth;
+                if !skip {
+                    // Prediction-vs-target SSE before coding: the distortion
+                    // of electing `skip`.
+                    let sse_skip = leaf_sse(
+                        targets,
+                        &work.planes,
                         r,
                         c,
                         subsize,
-                        choice.2,
                         mi_cols,
                         mi_rows,
                         ssx,
                         ssy,
-                        bit_depth,
-                        filt,
                     );
-                    skip = true;
+                    {
+                        let mut cache = token_cache.borrow_mut();
+                        for (plane, sx, sy, tx_sz, block) in blocks {
+                            let dc_q =
+                                get_dc_quant(plane, &seg, &quant, usize::from(leaf_seg), bd8);
+                            let ac_q =
+                                get_ac_quant(plane, &seg, &quant, usize::from(leaf_seg), bd8);
+                            reconstruct_block(
+                                &mut work.planes[plane],
+                                sx as usize,
+                                sy as usize,
+                                tx_sz,
+                                &block,
+                                dc_q,
+                                ac_q,
+                                DCT_DCT,
+                                false,
+                                bit_depth,
+                            );
+                            cache.insert((plane, sx, sy), block);
+                        }
+                    }
+                    // Skip-if-no-gain guard: coding the residual must
+                    // *strictly* reduce the leaf's SSE, else the bytes are
+                    // pure waste — and, chain-wise, a block whose coded
+                    // reconstruction is no closer than its prediction would
+                    // re-code equivalent noise every frame (the quantized
+                    // fixed point is never reached). Electing skip instead
+                    // makes the static-content chain monotone: a leaf's
+                    // reconstruction only ever changes when it strictly
+                    // improves.
+                    let sse_coded = leaf_sse(
+                        targets,
+                        &work.planes,
+                        r,
+                        c,
+                        subsize,
+                        mi_cols,
+                        mi_rows,
+                        ssx,
+                        ssy,
+                    );
+                    if sse_coded >= sse_skip {
+                        // Revert: restore the pure §8.5.2 prediction (the
+                        // reconstruction overwrote it) and drop the tokens.
+                        token_cache.borrow_mut().retain(|&(p, sx, sy), _| {
+                            !leaf_contains(r, c, subsize, ssx, ssy, p, sx, sy)
+                        });
+                        predict_inter_leaf2(
+                            &mut work.planes,
+                            ref_planes,
+                            second_planes,
+                            ref_w,
+                            ref_h,
+                            r,
+                            c,
+                            subsize,
+                            choice.2,
+                            mi_cols,
+                            mi_rows,
+                            ssx,
+                            ssy,
+                            bit_depth,
+                            filt,
+                        );
+                        skip = true;
+                    }
                 }
-            }
-            // Skip blocks reconstruct from prediction alone — the work
-            // planes already hold it. §6.4.10: a skip block never codes
-            // tx bits, so it carries the inferred size (== max_tx under
-            // TX_MODE_SELECT).
-            if let Some(se) = seg_election {
-                se.record(r, c, subsize, leaf_seg, mi_cols, mi_rows);
-            } else {
-                leaf_seg = 0;
-            }
-            InterTreeLeaf {
-                mi_size: subsize,
-                tx_size: if skip { max_tx } else { tx },
-                y_mode: choice.1,
-                interp_filter: filt,
-                ref_frame: choice.0,
-                mv: choice.2,
-                skip,
-                segment_id: leaf_seg,
-                sub: None,
-            }
-        });
+                // Skip blocks reconstruct from prediction alone — the work
+                // planes already hold it. §6.4.10: a skip block never codes
+                // tx bits, so it carries the inferred size (== max_tx under
+                // TX_MODE_SELECT).
+                if let Some(se) = seg_election {
+                    se.record(r, c, subsize, leaf_seg, mi_cols, mi_rows);
+                } else {
+                    leaf_seg = 0;
+                }
+                InterTreeLeaf {
+                    mi_size: subsize,
+                    tx_size: if skip { max_tx } else { tx },
+                    y_mode: choice.1,
+                    interp_filter: filt,
+                    ref_frame: choice.0,
+                    mv: choice.2,
+                    skip,
+                    segment_id: leaf_seg,
+                    sub: None,
+                }
+            });
 
-    // Replay cache (round 455): the leaf decisions and their tokens are
-    // memoised so the forward-update re-assembly below rewrites the
-    // identical symbols without re-running the search (the decisions
-    // depend on the running §6.4.4 state, which the re-assembly
-    // reproduces exactly, never on the probabilities).
-    let leaf_cache: RefCell<std::collections::HashMap<(u32, u32), InterTreeLeaf>> =
-        RefCell::new(std::collections::HashMap::new());
-    let planner_ref = &mut *planner;
-    let mut cached_planner: Box<InterTreePlanner<'_>> =
-        Box::new(|r: u32, c: u32, subsize: u8, state| -> InterTreeLeaf {
-            if let Some(leaf) = leaf_cache.borrow().get(&(r, c)) {
-                return *leaf;
-            }
-            let leaf = planner_ref(r, c, subsize, state);
-            leaf_cache.borrow_mut().insert((r, c), leaf);
-            leaf
-        });
-    let mut coeffs: Box<FrameCoefSource<'_>> = Box::new(
-        |_mi_r: u32, _mi_c: u32, plane: usize, sx: u32, sy: u32, _b: usize| -> Vec<i64> {
-            token_cache
-                .borrow()
-                .get(&(plane, sx, sy))
-                .cloned()
-                .expect("planner pre-computed this block's tokens")
-        },
-    );
+        // Drive the planner once over the frame, keeping every leaf
+        // and (through the planner) every block's tokens.
+        let leaf_cache: RefCell<std::collections::HashMap<(u32, u32), InterTreeLeaf>> =
+            RefCell::new(std::collections::HashMap::new());
+        let planner_ref = &mut *planner;
+        let mut cached_planner: Box<InterTreePlanner<'_>> =
+            Box::new(|r: u32, c: u32, subsize: u8, state| -> InterTreeLeaf {
+                if let Some((cs, ce)) = tile
+                    && (c < cs || c >= ce)
+                {
+                    // Another pass's tile: a syntactically valid
+                    // placeholder (never kept, never reconstructed).
+                    return InterTreeLeaf {
+                        mi_size: subsize,
+                        tx_size: MAX_TXSIZE_LOOKUP[subsize as usize],
+                        y_mode: ZEROMV,
+                        interp_filter: 0,
+                        ref_frame: [LAST_FRAME, NONE_REF_FRAME],
+                        mv: [[0, 0], [0, 0]],
+                        skip: true,
+                        segment_id: 0,
+                        sub: (subsize < crate::residual::BLOCK_8X8).then_some(
+                            crate::inter_block_writer::InterSubBlockSpec {
+                                modes: [ZEROMV; 4],
+                                mvs: [[[0, 0], [0, 0]]; 4],
+                            },
+                        ),
+                    };
+                }
+                let leaf = planner_ref(r, c, subsize, state);
+                leaf_cache.borrow_mut().insert((r, c), leaf);
+                leaf
+            });
+        let mut coeffs: Box<FrameCoefSource<'_>> = Box::new(
+            |_mi_r: u32, _mi_c: u32, plane: usize, sx: u32, sy: u32, _b: usize| -> Vec<i64> {
+                token_cache
+                    .borrow()
+                    .get(&(plane, sx, sy))
+                    .cloned()
+                    .expect("planner pre-computed this block's tokens")
+            },
+        );
+        let pass_plan = InterFrameTreePlan {
+            tx_mode,
+            reference_mode,
+            partitions: partitions.clone(),
+            prev_segment_ids: seg_election.and_then(|se| se.prev_map.map(<[u8]>::to_vec)),
+            // Without a supplied prev field, a non-ER header is this
+            // encoder's assertion that §7.2.6 derives 0 (hidden /
+            // intra / resized predecessor); with one, the writer
+            // models the scan.
+            prev_frame_mvs_absent: !hdr.error_resilient_mode && prev_frame_mvs.is_none(),
+            prev_frame_mvs: prev_frame_mvs.cloned(),
+        };
+        let first = crate::frame_writer::assemble_inter_frame_tree_ctx(
+            hdr,
+            &pass_plan,
+            &mut *cached_planner,
+            &mut *coeffs,
+            Some(driver),
+        )?;
+        drop(cached_planner);
+        drop(planner);
+        drop(coeffs);
+        Ok(InterPass {
+            leaves: leaf_cache.into_inner(),
+            tokens: token_cache.into_inner(),
+            recon: work.into_inner(),
+            first,
+        })
+    };
 
-    // A non-error-resilient header is this encoder's assertion that the
-    // §7.2.6 UsePrevFrameMvs derivation yields 0 for the frame (hidden
-    // / intra / differently-sized predecessor) — see the function docs.
+    // The bank the driving assembly codes against: the frame's loaded
+    // bank, so a whole-frame pass doubles as the first assembly below.
+    let default_bank = crate::compressed::FrameContext::default();
+    let base_bank = opts.entropy.map_or(&default_bank, |e| e.base);
+    let driver = crate::frame_writer::FrameEntropy {
+        base: base_bank,
+        coding: base_bank,
+    };
+    let tile_cols = 1usize << tile_cols_log2;
+    let workers = tuning.threads.min(tile_cols);
+    let (leaves, tokens, recon, mut first) = if workers > 1 && seg_election.is_none() {
+        // One pass per tile column, `workers` at a time.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut passes: Vec<(usize, Result<InterPass, Error>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut out = Vec::new();
+                        loop {
+                            let t = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if t >= tile_cols {
+                                break;
+                            }
+                            let cs = crate::partition::get_tile_offset(
+                                t as u32,
+                                mi_cols,
+                                tile_cols_log2,
+                            );
+                            let ce = crate::partition::get_tile_offset(
+                                t as u32 + 1,
+                                mi_cols,
+                                tile_cols_log2,
+                            );
+                            out.push((t, run_pass(Some((cs, ce)), None, &driver), cs, ce));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("tile pass panicked"))
+                .map(|(t, pass, _, _)| (t, pass))
+                .collect()
+        });
+        passes.sort_by_key(|p| p.0);
+        let mut leaves = std::collections::HashMap::new();
+        let mut tokens = std::collections::HashMap::new();
+        let mut recon = ReconState::new(mi_cols, mi_rows, ssx, ssy, bit_depth);
+        for (t, pass) in passes {
+            let pass = pass?;
+            let cs = crate::partition::get_tile_offset(t as u32, mi_cols, tile_cols_log2);
+            let ce = crate::partition::get_tile_offset(t as u32 + 1, mi_cols, tile_cols_log2);
+            leaves.extend(pass.leaves);
+            tokens.extend(pass.tokens);
+            for (plane, dst) in recon.planes.iter_mut().enumerate() {
+                let shift = u32::from(plane > 0 && ssx);
+                dst.copy_cols_from(
+                    &pass.recon.planes[plane],
+                    ((cs * 8) >> shift) as usize,
+                    ((ce * 8) >> shift) as usize,
+                );
+            }
+        }
+        (leaves, tokens, recon, None)
+    } else {
+        let pass = run_pass(None, seg_election, &driver)?;
+        (pass.leaves, pass.tokens, pass.recon, Some(pass.first))
+    };
+
+    // Assemble from the kept decisions: against the loaded bank (the
+    // whole-frame pass already did), then — when forward updates are
+    // elected — against the updated bank.
     let plan = InterFrameTreePlan {
         tx_mode,
         reference_mode,
         partitions,
         prev_segment_ids: seg_election.and_then(|se| se.prev_map.map(<[u8]>::to_vec)),
-        // Without a supplied prev field, a non-ER header is this
-        // encoder's assertion that §7.2.6 derives 0 (hidden / intra /
-        // resized predecessor); with one, the writer models the scan.
         prev_frame_mvs_absent: !hdr.error_resilient_mode && prev_frame_mvs.is_none(),
         prev_frame_mvs: prev_frame_mvs.cloned(),
     };
@@ -5005,25 +6215,59 @@ pub(crate) fn encode_pframe_lossy_tree_motion_opts(
         allow_high_precision_mv: hdr.allow_high_precision_mv,
     };
     let (bytes, state, counts, coding) = assemble_with_entropy(opts.entropy, gates, |fe| {
+        if let Some(done) = first.take() {
+            return Ok(done);
+        }
+        let mut stored_planner: Box<InterTreePlanner<'_>> =
+            Box::new(|r: u32, c: u32, _subsize: u8, _state| -> InterTreeLeaf {
+                *leaves.get(&(r, c)).expect("a pass planned this leaf")
+            });
+        let mut stored_coeffs: Box<FrameCoefSource<'_>> = Box::new(
+            |_mi_r: u32, _mi_c: u32, plane: usize, sx: u32, sy: u32, _b: usize| -> Vec<i64> {
+                tokens
+                    .get(&(plane, sx, sy))
+                    .cloned()
+                    .expect("a pass coded this block")
+            },
+        );
         crate::frame_writer::assemble_inter_frame_tree_ctx(
             hdr,
             &plan,
-            &mut *cached_planner,
-            &mut *coeffs,
+            &mut *stored_planner,
+            &mut *stored_coeffs,
             Some(fe),
         )
     })?;
-    drop(cached_planner);
-    drop(planner);
-    drop(coeffs);
+    if let Some(store) = replay {
+        *store.0.borrow_mut() = Some(InterReplayData {
+            partitions: plan.partitions,
+            leaves,
+            tokens,
+            recon: recon.clone(),
+        });
+    }
     Ok(EncodedFrame {
         bytes,
-        recon: work.into_inner(),
+        recon,
         state,
         counts,
         coding,
         tx_mode,
     })
+}
+
+/// The products of one planning pass over an inter frame.
+struct InterPass {
+    leaves: std::collections::HashMap<(u32, u32), crate::frame_writer::InterTreeLeaf>,
+    tokens: std::collections::HashMap<(usize, u32, u32), Vec<i64>>,
+    recon: ReconState,
+    /// The driving assembly's output (the frame against the loaded
+    /// bank, when the pass covered the whole frame).
+    first: (
+        Vec<u8>,
+        crate::decode_block::Vp9FrameState,
+        Box<crate::prob_adapt::FrameCounts>,
+    ),
 }
 
 /// Assemble one frame under [`EntropyOpts`]: first against the loaded
@@ -5906,6 +7150,91 @@ fn finish_frame_with_filter_deltas(
     Ok((bytes, recon))
 }
 
+/// [`finish_frame_with_filter_deltas`] with the level elected by the
+/// bracketing descent of
+/// [`crate::recon_filter::elect_filter_level_bracket`] (about a dozen
+/// §8.8 passes instead of seventy), the sharpness left at the header's
+/// value, and the six delta axes elected only when `deltas` is set.
+/// Without `deltas` the frame filters on the §7.2.8 persistent values
+/// and codes no update, exactly as the decoder folds them.
+#[allow(clippy::too_many_arguments)]
+fn finish_frame_with_filter_bracket(
+    hdr: &Vp9FrameHeader,
+    bytes0: Vec<u8>,
+    recon0: ReconState,
+    state0: crate::decode_block::Vp9FrameState,
+    targets: &[Plane; 3],
+    vis_w: usize,
+    vis_h: usize,
+    persist: &mut LfDeltaState,
+    deltas: bool,
+    coarse: bool,
+    threads: usize,
+    re_encode: impl FnOnce(
+        &Vp9FrameHeader,
+    )
+        -> Result<(Vec<u8>, ReconState, crate::decode_block::Vp9FrameState), Error>,
+) -> Result<(Vec<u8>, ReconState), Error> {
+    use crate::recon_filter::{
+        elect_filter_level_bracket, elect_lf_deltas, filter_reconstruction_with_deltas,
+    };
+
+    let level = elect_filter_level_bracket(
+        &recon0,
+        &state0,
+        hdr,
+        targets,
+        vis_w,
+        vis_h,
+        persist.ref_deltas,
+        persist.mode_deltas,
+        threads,
+        if coarse { 4 } else { 1 },
+    );
+    if level == 0 {
+        return Ok((bytes0, recon0));
+    }
+    let mut hdr2 = *hdr;
+    hdr2.loop_filter.level = level;
+    let (ref_deltas, mode_deltas) = if deltas {
+        elect_lf_deltas(
+            &recon0,
+            &state0,
+            &hdr2,
+            targets,
+            vis_w,
+            vis_h,
+            persist.ref_deltas,
+            persist.mode_deltas,
+        )
+    } else {
+        (persist.ref_deltas, persist.mode_deltas)
+    };
+    let mut any_update = false;
+    for (i, slot) in hdr2.loop_filter.ref_deltas.iter_mut().enumerate() {
+        if ref_deltas[i] != persist.ref_deltas[i] {
+            *slot = Some(ref_deltas[i]);
+            any_update = true;
+        }
+    }
+    for (i, slot) in hdr2.loop_filter.mode_deltas.iter_mut().enumerate() {
+        if mode_deltas[i] != persist.mode_deltas[i] {
+            *slot = Some(mode_deltas[i]);
+            any_update = true;
+        }
+    }
+    if hdr.frame_type == FrameType::NonKeyFrame {
+        hdr2.loop_filter.delta_enabled = true;
+    }
+    hdr2.loop_filter.delta_update = any_update;
+
+    let (bytes, mut recon, state) = re_encode(&hdr2)?;
+    filter_reconstruction_with_deltas(&mut recon, &state, &hdr2, ref_deltas, mode_deltas);
+    persist.ref_deltas = ref_deltas;
+    persist.mode_deltas = mode_deltas;
+    Ok((bytes, recon))
+}
+
 /// [`finish_frame_with_filter_deltas`] under a byte budget (the
 /// rate-controlled chain): the `(level, sharpness)` election is free
 /// (§6.2.8 fixed-width fields), but a moved delta slot codes a 1 + 7
@@ -6224,6 +7553,8 @@ pub(crate) struct LossyGopEncoder {
     /// (eighth-pel) of the list-0 motion vector over its inter MIs (0
     /// for the keyframe) — the two-pass first-pass statistic.
     pub(crate) last_motion_activity: u32,
+    /// Search effort (the batch entries keep [`EncTuning::EXHAUSTIVE`]).
+    tuning: EncTuning,
 }
 
 impl LossyGopEncoder {
@@ -6252,7 +7583,20 @@ impl LossyGopEncoder {
             #[cfg(test)]
             last_counts: None,
             last_motion_activity: 0,
+            tuning: EncTuning::EXHAUSTIVE,
         })
+    }
+
+    /// Set the search effort.
+    pub fn with_tuning(mut self, tuning: EncTuning) -> Self {
+        self.tuning = tuning;
+        self
+    }
+
+    /// Set the worker-thread budget (`<= 1` is serial); the coded
+    /// bytes do not depend on it.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.tuning.threads = threads.max(1);
     }
 
     /// The §6.1.2 bank mirror (decoder-mirror tests).
@@ -6282,6 +7626,16 @@ impl LossyGopEncoder {
         ]
     }
 
+    /// Start a new GOP: the next [`Self::push`] codes a keyframe. The
+    /// keyframe path re-seeds every piece of chain state itself (both
+    /// reference slots, the motion field, the §7.2.8 delta baseline,
+    /// and — through the keyframe header — the §6.1.2 banks).
+    pub fn restart(&mut self) {
+        self.prev_recon = None;
+        self.golden = None;
+        self.prev_field = None;
+    }
+
     /// Encode the next frame of the GOP over MI-padded targets: the
     /// first call codes the keyframe, every later call a P-frame
     /// referencing the previous push's filtered reconstruction.
@@ -6294,24 +7648,46 @@ impl LossyGopEncoder {
         let w = width as usize;
         let h = height as usize;
         let (cw, ch) = fmt.chroma_dims(width, height);
+        let tile_cols_log2 = self
+            .tuning
+            .tile_cols_log2
+            .unwrap_or_else(|| auto_tile_cols_log2(width));
 
         let Some(prev_recon) = self.prev_recon.as_ref() else {
             // Lossy keyframe over the content-adaptive partition/tx
             // tree, with the elected §8.8 filter params and the
             // filtered reconstruction.
-            let mut kf_hdr = lossy_keyframe_header_fmt(width, height, base_q_idx, fmt);
+            // Every later frame of the GOP predicts from the keyframe,
+            // so its quality is paid for once and collected many times:
+            // it is coded at a finer quantizer than the inter frames.
+            let kf_q = self.tuning.key_q(base_q_idx);
+            let mut kf_hdr = lossy_keyframe_header_fmt(width, height, kf_q, fmt);
+            kf_hdr.tile_info.tile_cols_log2 = tile_cols_log2;
             if adaptive {
                 set_adaptive_entropy_flags(&mut kf_hdr);
             }
-            let kf_plan = plan_keyframe_tree(
-                targets,
-                (height + 7) >> 3,
-                (width + 7) >> 3,
-                fmt.ssx,
-                fmt.ssy,
-                u32::from(fmt.bit_depth),
-                base_q_idx,
-            );
+            let kf_plan = if self.tuning.intra_rd {
+                plan_keyframe_tree_rd(
+                    targets,
+                    (height + 7) >> 3,
+                    (width + 7) >> 3,
+                    fmt.ssx,
+                    fmt.ssy,
+                    u32::from(fmt.bit_depth),
+                    kf_q,
+                    self.tuning.threads,
+                )
+            } else {
+                plan_keyframe_tree(
+                    targets,
+                    (height + 7) >> 3,
+                    (width + 7) >> 3,
+                    fmt.ssx,
+                    fmt.ssy,
+                    u32::from(fmt.bit_depth),
+                    kf_q,
+                )
+            };
             // §6.2 / §6.1.2 mirror: the keyframe resets every bank and
             // codes against the defaults (with elected forward updates).
             let kf_idx = self.entropy.begin_frame(&kf_hdr);
@@ -6351,9 +7727,28 @@ impl LossyGopEncoder {
             } else {
                 None
             };
-            let (kf_bytes, kf_recon) = finish_frame_with_filter(
-                &kf_hdr, kf0, kf_recon0, kf_state0, targets, w, h, encode_kf,
-            )?;
+            let (kf_bytes, kf_recon) = if self.tuning.lf == LfSearch::Exhaustive {
+                finish_frame_with_filter(
+                    &kf_hdr, kf0, kf_recon0, kf_state0, targets, w, h, encode_kf,
+                )?
+            } else {
+                // A keyframe resets the §7.2.8 deltas and codes none.
+                let mut fresh = LfDeltaState::default();
+                finish_frame_with_filter_bracket(
+                    &kf_hdr,
+                    kf0,
+                    kf_recon0,
+                    kf_state0,
+                    targets,
+                    w,
+                    h,
+                    &mut fresh,
+                    false,
+                    self.tuning.lf == LfSearch::CoarseLevel,
+                    self.tuning.threads,
+                    encode_kf,
+                )?
+            };
             if adaptive {
                 let counts = kf_stash.finish(&mut self.entropy, &kf_hdr, kf_idx);
                 #[cfg(test)]
@@ -6411,6 +7806,7 @@ impl LossyGopEncoder {
             (prev[2].as_slice(), cw),
         ];
         let mut hdr = lossless_pframe_header_fmt(width, height, fmt);
+        hdr.tile_info.tile_cols_log2 = tile_cols_log2;
         if chained {
             // Shown non-error-resilient chain: §7.2.6 derives
             // UsePrevFrameMvs = 1 on the decode side, and the effective
@@ -6420,7 +7816,9 @@ impl LossyGopEncoder {
             hdr.error_resilient_mode = false;
             if adaptive {
                 set_adaptive_entropy_flags(&mut hdr);
-                set_switchable_interp(&mut hdr);
+                if self.tuning.interp_election {
+                    set_switchable_interp(&mut hdr);
+                }
             }
         }
         hdr.ref_frame_idx = Some([0, 1, 1]);
@@ -6444,6 +7842,8 @@ impl LossyGopEncoder {
             rdoq: true,
         };
         let stash = EntropyStash::default();
+        let tuning = self.tuning;
+        let replay = InterReplay::default();
         let re_encode = |hdr2: &Vp9FrameHeader| {
             encode_pframe_lossy_tree_motion_opts(
                 hdr2,
@@ -6454,10 +7854,12 @@ impl LossyGopEncoder {
                 height,
                 PFRAME_SEARCH_RANGE,
                 true,
-                true,
+                tuning.sub8x8,
                 &InterEncodeOpts {
                     prev_frame_mvs: prev_field,
                     entropy: adaptive.then_some(&eopts),
+                    tuning,
+                    replay: Some(&replay),
                     ..InterEncodeOpts::default()
                 },
             )
@@ -6472,7 +7874,22 @@ impl LossyGopEncoder {
         // baseline; the classic framing keeps its exact historical
         // bytes (staged-fixture pins) and its error-resilient headers
         // reset the deltas every frame anyway.
-        let (bytes, recon) = if chained {
+        let (bytes, recon) = if chained && tuning.lf != LfSearch::Exhaustive {
+            finish_frame_with_filter_bracket(
+                &hdr,
+                p0,
+                recon0,
+                state0,
+                targets,
+                w,
+                h,
+                &mut self.lf_persist,
+                tuning.lf == LfSearch::LevelAndDeltas,
+                tuning.lf == LfSearch::CoarseLevel,
+                tuning.threads,
+                re_encode,
+            )?
+        } else if chained {
             finish_frame_with_filter_deltas(
                 &hdr,
                 p0,
@@ -7269,6 +8686,7 @@ impl StructuredGopEncoder {
                     prev_frame_mvs: prev_field,
                     seg: seg_mode.enabled().then_some(&seg_election),
                     entropy: adapt.then_some(&eopts),
+                    ..InterEncodeOpts::default()
                 },
             )
             .map(|f| stash.record(f))
@@ -7503,9 +8921,9 @@ impl StructuredGopEncoder {
         } else {
             final_hdr.refresh_frame_flags
         };
-        for slot in 0..3 {
-            if mask & (1 << slot) != 0 {
-                self.slots[slot] = Some(crop.clone());
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if mask & (1 << index) != 0 {
+                *slot = Some(crop.clone());
             }
         }
         self.prev_field = next_field;
@@ -9003,6 +10421,12 @@ impl LosslessGopEncoder420 {
             prev_pixels: None,
             prev_field: None,
         })
+    }
+
+    /// Start a new GOP: the next [`Self::push`] codes a keyframe.
+    pub fn restart(&mut self) {
+        self.prev_pixels = None;
+        self.prev_field = None;
     }
 
     /// Encode the next frame of the lossless chain: the first call
@@ -14546,6 +15970,203 @@ mod entropy_mirror_tests {
 
     fn planar_to_yuv(f: &crate::decode_frame::Vp9DecodedFrame) -> Vec<u8> {
         f.to_planar_bytes()
+    }
+
+    /// Every `effort` level is a decoder mirror: across geometries
+    /// (64-aligned, partial superblocks, odd extents, smaller than one
+    /// superblock) and formats, each decoded frame equals the encoder's
+    /// reconstruction sample for sample, the probability bank matches,
+    /// and a restart codes a keyframe the decoder accepts mid-stream.
+    #[test]
+    fn effort_ladder_mirrors_the_decoder() {
+        let formats = [
+            LossyFormat::YUV420_8,
+            LossyFormat::new(8, false, false).unwrap(),
+            LossyFormat::new(10, true, true).unwrap(),
+            LossyFormat::new(12, true, false).unwrap(),
+        ];
+        for effort in 0..=2u32 {
+            for (w, h) in [(128u32, 64u32), (72, 56), (37, 59), (16, 8)] {
+                for fmt in formats {
+                    let tuning = EncTuning::for_effort(effort);
+                    let mut enc = LossyGopEncoder::new(w, h, 80, fmt, ChainModel::Adaptive)
+                        .expect("enc")
+                        .with_tuning(tuning);
+                    let mut dec = Vp9SequenceDecoder::new();
+                    let (cw, ch) = fmt.chroma_dims(w, h);
+                    for k in 0..6usize {
+                        if k == 4 {
+                            enc.restart();
+                        }
+                        let targets = if fmt.bit_depth == 8 {
+                            // 4:2:0 scene luma; chroma planes filled to
+                            // the format's own extents.
+                            let base = scene(w as usize, h as usize, k);
+                            let mut px = base[..(w * h) as usize].to_vec();
+                            for p in 0..2usize {
+                                for i in 0..cw * ch {
+                                    px.push(base[(i * 7 + p * 13 + k) % (w * h) as usize] / 2 + 60);
+                                }
+                            }
+                            padded_targets_from_u8(&px, w, h, fmt)
+                        } else {
+                            // Translating texture at the format's depth.
+                            let max = (1i64 << fmt.bit_depth) - 1;
+                            let at = |x: usize, y: usize, s: usize| -> u16 {
+                                let (x, y) = ((x + 2 * k) as i64, (y + k) as i64);
+                                (((x * 37 + y * 53 + s as i64 * 101) % 200 + (x ^ y) % 9) * max
+                                    / 256) as u16
+                            };
+                            let mut px = Vec::new();
+                            for y in 0..h as usize {
+                                for x in 0..w as usize {
+                                    px.push(at(x, y, 0));
+                                }
+                            }
+                            for p in 1..3usize {
+                                for y in 0..ch {
+                                    for x in 0..cw {
+                                        px.push(at(x, y, p));
+                                    }
+                                }
+                            }
+                            padded_targets_from_u16(&px, w, h, fmt)
+                        };
+                        let bytes = enc.push(&targets).expect("push");
+                        let out = dec.push_frame(&bytes).expect("decode").expect("shown");
+                        let recon = enc.prev_recon.as_ref().expect("recon");
+                        let crop = visible_crop_planes(recon, w as usize, h as usize, cw, ch);
+                        let got: [&[u16]; 3] = [&out.y, &out.u, &out.v];
+                        for (p, (g, e)) in got.iter().zip(&crop).enumerate() {
+                            assert!(
+                                g.iter().map(|&v| i32::from(v)).eq(e.iter().copied()),
+                                "effort {effort} {w}x{h} depth {} frame {k} plane {p}: decode != recon",
+                                fmt.bit_depth
+                            );
+                        }
+                        assert!(
+                            *enc.entropy_bank(0) == *dec.frame_context(0),
+                            "effort {effort} {w}x{h} frame {k}: FrameContext[0] differs"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The rate-distortion keyframe plan against the quadrant-mean
+    /// rule on flat areas crossed by sharp edges: fewer bytes and less
+    /// error at the same quantizer.
+    #[test]
+    fn rd_keyframe_plan_beats_the_mean_rule_on_edges() {
+        let (w, h) = (192usize, 128usize);
+        let mut px = Vec::with_capacity(w * h * 3 / 2);
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = (x as i64 - 90, y as i64 - 60);
+                let inside = dx * dx + dy * dy < 45 * 45;
+                let stripe = (x + 2 * y) % 37 < 3;
+                px.push(if inside ^ stripe {
+                    200u8
+                } else {
+                    40 + (x / 16) as u8
+                });
+            }
+        }
+        px.resize(w * h * 3 / 2, 128);
+        let fmt = LossyFormat::YUV420_8;
+        let run = |intra_rd: bool| -> (usize, u64) {
+            let tuning = EncTuning {
+                intra_rd,
+                key_q_scale: (1, 1),
+                ..EncTuning::for_effort(1)
+            };
+            let mut enc = LossyGopEncoder::new(w as u32, h as u32, 60, fmt, ChainModel::Adaptive)
+                .expect("enc")
+                .with_tuning(tuning);
+            let pkt = enc
+                .push(&padded_targets_from_u8(&px, w as u32, h as u32, fmt))
+                .expect("push");
+            let out = Vp9SequenceDecoder::new()
+                .push_frame(&pkt)
+                .expect("decode")
+                .expect("shown");
+            let sse = out
+                .y
+                .iter()
+                .zip(&px)
+                .map(|(&d, &s)| (i64::from(d) - i64::from(s)).pow(2) as u64)
+                .sum();
+            (pkt.len(), sse)
+        };
+        let (mean_bytes, mean_sse) = run(false);
+        let (rd_bytes, rd_sse) = run(true);
+        assert!(
+            rd_bytes < mean_bytes && rd_sse < mean_sse,
+            "rd {rd_bytes} B / sse {rd_sse} vs mean rule {mean_bytes} B / sse {mean_sse}"
+        );
+    }
+
+    /// The pattern search and the rate-aware decisions must pay for
+    /// themselves: on a textured pan with sensor-like noise the default
+    /// ladder codes the GOP in less than half the bytes of the
+    /// exhaustive reference search, at a quality within one decibel.
+    #[test]
+    fn default_effort_beats_the_reference_search_on_a_noisy_pan() {
+        let (w, h) = (128usize, 96usize);
+        let frame = |k: usize| -> Vec<u8> {
+            let mut px = Vec::with_capacity(w * h * 3 / 2);
+            let mut seed = 0x9e37_79b9_u32.wrapping_mul(k as u32 + 1);
+            for y in 0..h {
+                for x in 0..w {
+                    // 1.5 px / frame horizontal, 0.5 px / frame vertical.
+                    let (fx, fy) = (2 * x + 3 * k, 2 * y + k);
+                    let t = 128.0
+                        + 50.0 * (fx as f64 / 23.0).sin()
+                        + 40.0 * (fy as f64 / 17.0).cos()
+                        + 25.0 * ((fx + fy) as f64 / 9.0).sin();
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let noise = ((seed >> 24) as i32 % 7) - 3;
+                    px.push((t as i32 + noise).clamp(0, 255) as u8);
+                }
+            }
+            px.resize(w * h * 3 / 2, 128);
+            px
+        };
+        let fmt = LossyFormat::YUV420_8;
+        let run = |tuning: EncTuning| -> (usize, f64) {
+            let mut enc = LossyGopEncoder::new(w as u32, h as u32, 120, fmt, ChainModel::Adaptive)
+                .expect("enc")
+                .with_tuning(tuning);
+            let mut dec = Vp9SequenceDecoder::new();
+            let (mut bytes, mut sse) = (0usize, 0f64);
+            for k in 0..8 {
+                let src = frame(k);
+                let pkt = enc
+                    .push(&padded_targets_from_u8(&src, w as u32, h as u32, fmt))
+                    .expect("push");
+                bytes += pkt.len();
+                let out = dec.push_frame(&pkt).expect("decode").expect("shown");
+                sse += out
+                    .y
+                    .iter()
+                    .zip(&src)
+                    .map(|(&d, &s)| (f64::from(d) - f64::from(s)).powi(2))
+                    .sum::<f64>();
+            }
+            let mse = sse / (8 * w * h) as f64;
+            (bytes, 10.0 * (255.0 * 255.0 / mse).log10())
+        };
+        let (ref_bytes, ref_psnr) = run(EncTuning::EXHAUSTIVE);
+        let (bytes, psnr) = run(EncTuning::for_effort(1));
+        assert!(
+            2 * bytes < ref_bytes,
+            "default {bytes} B / {psnr:.2} dB vs reference {ref_bytes} B / {ref_psnr:.2} dB"
+        );
+        assert!(
+            psnr > ref_psnr - 1.0,
+            "default {bytes} B / {psnr:.2} dB vs reference {ref_bytes} B / {ref_psnr:.2} dB"
+        );
     }
 
     #[test]

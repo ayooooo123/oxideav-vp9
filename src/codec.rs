@@ -39,8 +39,8 @@ use crate::header::{ColorSpace, FrameType, parse_uncompressed_header};
 use crate::decode_frame::Vp9SequenceDecoder;
 use crate::frame_buf::FrameBuf;
 use crate::pixel_encoder::{
-    ChainModel, LosslessGopEncoder420, LossyFormat, LossyGopEncoder, padded_targets_from_u8,
-    padded_targets_from_u16,
+    ChainModel, EncTuning, LosslessGopEncoder420, LossyFormat, LossyGopEncoder,
+    padded_targets_from_u8, padded_targets_from_u16,
 };
 use crate::superframe::split_superframe;
 
@@ -552,15 +552,108 @@ impl Decoder for Vp9Decoder {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Vp9EncoderOptions {
-    /// §7.2.9 `base_q_idx` for every frame of the GOP (`1..=255`,
-    /// smaller = higher quality). Ignored when `lossless` is set.
+    /// §7.2.9 `base_q_idx` of the inter frames (`1..=255`, smaller =
+    /// higher quality); keyframes are coded at three quarters of it
+    /// (every later frame predicts from them). Ignored when `lossless`
+    /// is set.
     pub q: u32,
     /// Lossless encode (§7.2.9 `Lossless == 1`: `base_q_idx == 0` with
     /// zero deltas — the §8.7.2 WHT path). Requires 8-bit 4:2:0 input.
     pub lossless: bool,
+    /// Keyframe interval in frames: frame `n` is coded as a keyframe
+    /// whenever `n % gop == 0`, so every keyframe packet is a random
+    /// access point (§7.2 `setup_past_independence( )` — reference
+    /// buffers, probability banks and loop-filter deltas all restart).
+    /// `0` (the default) codes one keyframe at the start of the stream
+    /// and inter frames from then on: the encoder cannot know the frame
+    /// rate a caller's "one second" would be, and an interval is a
+    /// container / seeking policy, so periodic keyframes are opt-in.
+    pub gop: u32,
+    /// The time base of the input `pts` values as `"num/den"` seconds
+    /// per tick (for example `"1/90000"`), when it is not the frame
+    /// period. Empty (the default): one tick is one frame —
+    /// `den/num` of `CodecParameters::frame_rate`.
+    pub time_base: String,
+    /// Search effort of the lossy encoder, `0..=2` (default `1`);
+    /// higher is slower and smaller. Every level runs the
+    /// predictor-centred motion search over ±64 pixels, the top-down
+    /// rate-aware partition plan, and rate-distortion transform-size /
+    /// skip decisions:
+    ///
+    /// * `0` — no below-8x8 motion splits, one interpolation kernel
+    ///   (`EIGHTTAP`) for every block, the two largest transform sizes
+    ///   per block, the loop-filter level to within four;
+    /// * `1` — below-8x8 splits, a per-block interpolation kernel
+    ///   election, transform sizes tried downward while they improve,
+    ///   the exact loop-filter level by a bracketing search;
+    /// * `2` — every transform size, and the six loop-filter deltas.
+    pub effort: u32,
+    /// Code with the exhaustive reference search of the batch entry
+    /// points instead of the `effort` ladder: every vector of a ±8
+    /// pixel window per block, every loop-filter level, keyframes at
+    /// `q`. Byte-identical to [`crate::encode_vp9_lossy_sequence`] and
+    /// its format variants; several times slower than any `effort`
+    /// and, its block decisions not being rate-aware, larger on most
+    /// content.
+    pub reference_search: bool,
+    /// Worker threads of the lossy encoder (`0` / `1`, the default:
+    /// serial). The coded bytes are the same at every count. Threads
+    /// work on tile columns (see `tile_columns`), on the superblocks
+    /// of a keyframe's partition plan, and on the loop-filter level
+    /// search. [`Encoder::set_execution_context`] sets the same budget.
+    pub threads: u32,
+    /// §6.2.13 `tile_cols_log2` — the frame is coded as `1 <<
+    /// tile_columns` independently decodable columns. `-1` (the
+    /// default) chooses by width: one column below 768 pixels, two at
+    /// 1280, four at 1920, eight at 3840. The choice never depends on
+    /// `threads`.
+    pub tile_columns: i32,
 }
 
 impl Vp9EncoderOptions {
+    /// Set `gop` (frames between keyframes; `0` = first frame only).
+    #[must_use]
+    pub fn with_gop(mut self, v: u32) -> Self {
+        self.gop = v;
+        self
+    }
+
+    /// Set `threads` (`0` / `1` = serial).
+    #[must_use]
+    pub fn with_threads(mut self, v: u32) -> Self {
+        self.threads = v;
+        self
+    }
+
+    /// Set `tile_columns` (`tile_cols_log2`; `-1` = by width).
+    #[must_use]
+    pub fn with_tile_columns(mut self, v: i32) -> Self {
+        self.tile_columns = v;
+        self
+    }
+
+    /// Set `reference_search`.
+    #[must_use]
+    pub fn with_reference_search(mut self, v: bool) -> Self {
+        self.reference_search = v;
+        self
+    }
+
+    /// Set `effort` (`0..=2`).
+    #[must_use]
+    pub fn with_effort(mut self, v: u32) -> Self {
+        self.effort = v;
+        self
+    }
+
+    /// Set `time_base` (`"num/den"` seconds per `pts` tick; empty =
+    /// one tick per frame).
+    #[must_use]
+    pub fn with_time_base(mut self, v: impl Into<String>) -> Self {
+        self.time_base = v.into();
+        self
+    }
+
     /// Set `q`.
     #[must_use]
     pub fn with_q(mut self, v: u32) -> Self {
@@ -581,6 +674,12 @@ impl Default for Vp9EncoderOptions {
         Self {
             q: 110,
             lossless: false,
+            gop: 0,
+            time_base: String::new(),
+            effort: 1,
+            reference_search: false,
+            threads: 1,
+            tile_columns: -1,
         }
     }
 }
@@ -591,7 +690,7 @@ impl CodecOptionsStruct for Vp9EncoderOptions {
             name: "q",
             kind: OptionKind::U32,
             default: OptionValue::U32(110),
-            help: "quantizer index (base_q_idx) for every frame, 1..=255; smaller = higher quality",
+            help: "quantizer index (base_q_idx) of the inter frames, 1..=255; smaller = higher quality (keyframes use 3/4 of it)",
         },
         OptionField {
             name: "lossless",
@@ -599,12 +698,54 @@ impl CodecOptionsStruct for Vp9EncoderOptions {
             default: OptionValue::Bool(false),
             help: "lossless encode (WHT residual path); requires yuv420p input",
         },
+        OptionField {
+            name: "gop",
+            kind: OptionKind::U32,
+            default: OptionValue::U32(0),
+            help: "keyframe interval in frames (a keyframe every `gop` frames); 0 = first frame only",
+        },
+        OptionField {
+            name: "time_base",
+            kind: OptionKind::String,
+            default: OptionValue::String(String::new()),
+            help: "time base of the input pts as num/den seconds per tick; empty = one tick per frame (1 / frame_rate)",
+        },
+        OptionField {
+            name: "effort",
+            kind: OptionKind::U32,
+            default: OptionValue::U32(1),
+            help: "search effort 0..=2: higher is slower and smaller",
+        },
+        OptionField {
+            name: "reference_search",
+            kind: OptionKind::Bool,
+            default: OptionValue::Bool(false),
+            help: "exhaustive reference search (the batch entry points' bytes); slower and larger than any effort",
+        },
+        OptionField {
+            name: "threads",
+            kind: OptionKind::U32,
+            default: OptionValue::U32(1),
+            help: "worker threads (0 or 1 = serial); the output is byte-identical at every count",
+        },
+        OptionField {
+            name: "tile_columns",
+            kind: OptionKind::I32,
+            default: OptionValue::I32(-1),
+            help: "log2 of the number of tile columns; -1 = by width (2 at 1280, 4 at 1920)",
+        },
     ];
 
     fn apply(&mut self, key: &str, value: &OptionValue) -> CoreResult<()> {
         match key {
             "q" => self.q = value.as_u32()?,
             "lossless" => self.lossless = value.as_bool()?,
+            "gop" => self.gop = value.as_u32()?,
+            "time_base" => self.time_base = value.as_str()?.to_owned(),
+            "effort" => self.effort = value.as_u32()?,
+            "reference_search" => self.reference_search = value.as_bool()?,
+            "threads" => self.threads = value.as_u32()?,
+            "tile_columns" => self.tile_columns = value.as_i32()?,
             _ => unreachable!("guarded by SCHEMA"),
         }
         Ok(())
@@ -627,6 +768,21 @@ enum GopBackend {
 /// [`crate::encode_vp9_lossy_sequence`] /
 /// [`crate::encode_vp9_lossless_sequence`], one frame per
 /// [`Self::send_frame`]).
+///
+/// **Keyframes.** Frame 0 is a keyframe; with the `gop` option every
+/// `gop`-th frame is one too, and [`Self::force_keyframe`] requests one
+/// for the next frame. Each keyframe restarts the reference chain, the
+/// probability banks and the loop-filter deltas (§7.2
+/// `setup_past_independence( )`), so every packet flagged `keyframe`
+/// is a random access point.
+///
+/// **Timing.** One packet per frame, in display order: `pts` and `dts`
+/// are the frame's `pts`, on the time base those values are in — the
+/// frame period `frame_rate.den / frame_rate.num` (frame-count `pts`),
+/// or the `time_base` option when the caller's `pts` use another unit —
+/// and `duration` is one frame. With neither a frame rate nor a
+/// `time_base` the unit is unknown: the time base stays 1/1000 and no
+/// duration is claimed.
 pub struct Vp9Encoder {
     id: CodecId,
     output: CodecParameters,
@@ -639,6 +795,42 @@ pub struct Vp9Encoder {
     pending: VecDeque<Packet>,
     frames_sent: u64,
     flushed: bool,
+    /// Keyframe interval (`0` = first frame only).
+    gop: u32,
+    /// Frames coded since the last keyframe (the keyframe counts 1).
+    since_key: u64,
+    /// A caller's [`Self::force_keyframe`] request for the next frame.
+    key_requested: bool,
+    /// The time base packet timestamps are expressed in.
+    time_base: TimeBase,
+    /// One frame period in `time_base` ticks, when the frame rate is
+    /// known (and the period is a whole number of ticks).
+    frame_ticks: Option<i64>,
+}
+
+/// Parse a `"num/den"` time base (both positive).
+fn parse_time_base(s: &str) -> Option<TimeBase> {
+    let (n, d) = s.split_once('/')?;
+    let (n, d) = (n.trim().parse::<i64>().ok()?, d.trim().parse::<i64>().ok()?);
+    (n > 0 && d > 0).then(|| TimeBase::new(n, d))
+}
+
+/// The options this encoder parses out of a `CodecParameters::options`
+/// bag: a pipeline forwards container track records to encoders under
+/// dotted, container-namespaced keys (`mkv.*`, `mp4.*`, `avi.*`, ...),
+/// which are not this codec's to judge and are left alone; a key in the
+/// codec's own `vp9.` namespace is the bare option of the same name;
+/// bare keys are this codec's own and stay strictly checked.
+fn own_options(all: &oxideav_core::CodecOptions) -> oxideav_core::CodecOptions {
+    let mut own = oxideav_core::CodecOptions::new();
+    for (k, v) in all.iter() {
+        match k.split_once('.') {
+            None => own.insert(k, v),
+            Some(("vp9", rest)) => own.insert(rest, v),
+            Some(_) => {}
+        }
+    }
+    own
 }
 
 impl std::fmt::Debug for Vp9Encoder {
@@ -668,7 +860,36 @@ impl Vp9Encoder {
         // No declared layout: 8-bit 4:2:0 (profile 0), the format every
         // VP9 decoder supports.
         let fmt = params.pixel_format.unwrap_or(PixelFormat::Yuv420P);
-        let opts: Vp9EncoderOptions = parse_options(&params.options)?;
+        let opts: Vp9EncoderOptions = parse_options(&own_options(&params.options))?;
+        if opts.effort > 2 {
+            return Err(CoreError::invalid("vp9 encoder: effort must be in 0..=2"));
+        }
+
+        // Packet timing: input pts count frames unless the caller names
+        // their unit, so the packet time base is the frame period —
+        // the reciprocal of the declared frame rate. With neither a
+        // frame rate nor a `time_base` the unit is unknown: packets
+        // carry the pts unchanged on the historical 1/1000 base and no
+        // duration.
+        let rate = params.frame_rate.filter(|r| r.num > 0 && r.den > 0);
+        let (time_base, frame_ticks) = if opts.time_base.is_empty() {
+            match rate {
+                Some(r) => (TimeBase::new(r.den, r.num), Some(1)),
+                None => (TimeBase::MILLIS, None),
+            }
+        } else {
+            let tb = parse_time_base(&opts.time_base).ok_or_else(|| {
+                CoreError::invalid("vp9 encoder: time_base must be num/den with positive integers")
+            })?;
+            // One frame = den/num seconds = den * tb.den / (num * tb.num) ticks.
+            let ticks = rate.and_then(|r| {
+                let n = i128::from(r.den) * i128::from(tb.den());
+                let d = i128::from(r.num) * i128::from(tb.num());
+                let q = (n + d / 2) / d;
+                i64::try_from(q).ok().filter(|&q| q > 0)
+            });
+            (tb, ticks)
+        };
 
         let Some((bit_depth, ssx, ssy)) = format_triple(fmt) else {
             return Err(CoreError::unsupported(format!(
@@ -691,7 +912,26 @@ impl Vp9Encoder {
             let lossy_fmt = LossyFormat::new(bit_depth, ssx, ssy).map_err(map_err)?;
             GopBackend::Lossy(Box::new(
                 LossyGopEncoder::new(width, height, q, lossy_fmt, ChainModel::Adaptive)
-                    .map_err(map_err)?,
+                    .map_err(map_err)?
+                    .with_tuning(if opts.reference_search {
+                        EncTuning::EXHAUSTIVE
+                    } else {
+                        let (min, max) = crate::pixel_encoder::tile_cols_log2_bounds(width);
+                        let tile_cols_log2 = match opts.tile_columns {
+                            -1 => None,
+                            v if (i32::from(min)..=i32::from(max)).contains(&v) => Some(v as u8),
+                            _ => {
+                                return Err(CoreError::invalid(format!(
+                                    "vp9 encoder: tile_columns must be -1 or in {min}..={max} at width {width}"
+                                )));
+                            }
+                        };
+                        EncTuning {
+                            threads: (opts.threads as usize).max(1),
+                            tile_cols_log2,
+                            ..EncTuning::for_effort(opts.effort)
+                        }
+                    }),
             ))
         };
 
@@ -713,7 +953,25 @@ impl Vp9Encoder {
             pending: VecDeque::new(),
             frames_sent: 0,
             flushed: false,
+            gop: opts.gop,
+            since_key: 0,
+            key_requested: false,
+            time_base,
+            frame_ticks,
         })
+    }
+
+    /// Code the next frame sent as a keyframe (a random access point),
+    /// whatever the `gop` interval says; the interval restarts there.
+    pub fn force_keyframe(&mut self) {
+        self.key_requested = true;
+    }
+
+    /// The time base of the packets this encoder emits: the `time_base`
+    /// option when given, else the frame period (`1 / frame_rate`),
+    /// else — with no frame rate declared — 1/1000.
+    pub fn time_base(&self) -> TimeBase {
+        self.time_base
     }
 
     /// De-stride the frame's three planes into one packed planar byte
@@ -783,6 +1041,19 @@ impl Encoder for Vp9Encoder {
             return Err(CoreError::invalid("vp9 encoder: expected a video frame"));
         };
         let planar = self.packed_planar(v)?;
+        // §7.2: a keyframe restarts every piece of cross-frame state
+        // (the engines drop their reference chain, the entropy banks
+        // and the loop-filter delta baseline on `restart`), so each
+        // one is a clean random access point.
+        let keyframe = self.frames_sent == 0
+            || self.key_requested
+            || (self.gop > 0 && self.since_key >= u64::from(self.gop));
+        if keyframe && self.frames_sent > 0 {
+            match &mut self.backend {
+                GopBackend::Lossless(enc) => enc.restart(),
+                GopBackend::Lossy(enc) => enc.restart(),
+            }
+        }
         let bytes = match &mut self.backend {
             GopBackend::Lossless(enc) => enc.push(&planar).map_err(map_err)?,
             GopBackend::Lossy(enc) => {
@@ -810,11 +1081,15 @@ impl Encoder for Vp9Encoder {
                 enc.push(&targets).map_err(map_err)?
             }
         };
-        let keyframe = self.frames_sent == 0;
+        self.key_requested = false;
+        self.since_key = if keyframe { 1 } else { self.since_key + 1 };
         self.frames_sent += 1;
-        let mut packet = Packet::new(0, TimeBase::MILLIS, bytes).with_keyframe(keyframe);
+        // One packet per frame in display order (no hidden frames, no
+        // reordering): dts == pts, and the packet lasts one frame.
+        let mut packet = Packet::new(0, self.time_base, bytes).with_keyframe(keyframe);
         packet.pts = v.pts;
         packet.dts = v.pts;
+        packet.duration = self.frame_ticks;
         self.pending.push_back(packet);
         Ok(())
     }
@@ -832,6 +1107,14 @@ impl Encoder for Vp9Encoder {
         // flushing only marks end-of-stream for the receive loop.
         self.flushed = true;
         Ok(())
+    }
+
+    fn set_execution_context(&mut self, ctx: &ExecutionContext) {
+        // The caller's threading budget; the coded bytes are the same
+        // at every budget (the lossless path is serial).
+        if let GopBackend::Lossy(enc) = &mut self.backend {
+            enc.set_threads(ctx.threads);
+        }
     }
 }
 

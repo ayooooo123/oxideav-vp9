@@ -363,6 +363,85 @@ pub(crate) fn elect_filter_params_at(
     (best_level, best_sharpness)
 }
 
+/// Elect the frame `loop_filter_level` by a **bracketing descent**:
+/// the visible-extent error is close to unimodal in the level, so
+/// instead of probing all 63 the search starts with levels 16 / 32 /
+/// 48 and halves the step around the best one (16, 8, 4, 2, 1 — or
+/// only down to `last_step`) — at most eleven §8.8 passes. Level 0 (no filter, §8.1 step 2) is the
+/// baseline every candidate must strictly beat. Sharpness is the
+/// header's.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn elect_filter_level_bracket(
+    recon: &ReconState,
+    state: &Vp9FrameState,
+    hdr: &Vp9FrameHeader,
+    targets: &[Plane; 3],
+    vis_w: usize,
+    vis_h: usize,
+    ref_deltas: [i8; 4],
+    mode_deltas: [i8; 2],
+    threads: usize,
+    last_step: i32,
+) -> u8 {
+    let ssx = hdr.color_config.subsampling_x;
+    let ssy = hdr.color_config.subsampling_y;
+    let arrays = FilterMiArrays::from_state(state);
+    // One probe: filter a copy of the reconstruction at `level`.
+    let probe_sse = |level: i32| -> u64 {
+        let mut cand_hdr = *hdr;
+        cand_hdr.loop_filter.level = level as u8;
+        let lvl_lookup = loop_filter_frame_init(
+            &cand_hdr.loop_filter,
+            &cand_hdr.segmentation,
+            ref_deltas,
+            mode_deltas,
+        );
+        let mut probe = recon.planes.clone();
+        run_filter(&mut probe, &arrays, state, &cand_hdr, &lvl_lookup);
+        visible_sse(&probe, targets, vis_w, vis_h, ssx, ssy)
+    };
+    // The two candidates of a step are independent probes: with a
+    // thread to spare they run side by side (the comparisons that
+    // follow are the same either way).
+    let max = MAX_LOOP_FILTER;
+    let probe_pair = |a: i32, b: i32| -> [Option<u64>; 2] {
+        let ok = |l: i32| (1..=max).contains(&l);
+        if threads > 1 && ok(a) && ok(b) {
+            std::thread::scope(|scope| {
+                let ha = scope.spawn(|| probe_sse(a));
+                let sb = probe_sse(b);
+                [Some(ha.join().expect("filter probe panicked")), Some(sb)]
+            })
+        } else {
+            [ok(a).then(|| probe_sse(a)), ok(b).then(|| probe_sse(b))]
+        }
+    };
+
+    let base_sse = visible_sse(&recon.planes, targets, vis_w, vis_h, ssx, ssy);
+    let mut centre = 32i32;
+    let mut centre_sse = probe_sse(centre);
+    let mut step = 16i32;
+    while step >= last_step {
+        let cands = [centre - step, centre + step];
+        let sses = probe_pair(cands[0], cands[1]);
+        for (cand, sse) in cands.into_iter().zip(sses) {
+            // Ties keep the lower level (less filtering).
+            if let Some(sse) = sse
+                && (sse < centre_sse || (sse == centre_sse && cand < centre))
+            {
+                centre_sse = sse;
+                centre = cand;
+            }
+        }
+        step /= 2;
+    }
+    if centre_sse < base_sse {
+        centre as u8
+    } else {
+        0
+    }
+}
+
 /// Per-delta candidate values the §6.2.8 delta election probes on each
 /// axis — a coarse-to-fine ladder over the s(6)-codeable `-63..=63`
 /// range keeping the search bounded (6 axes x ≤11 probes of a full
