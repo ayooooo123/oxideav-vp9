@@ -270,9 +270,9 @@ fn clip1(x: i32, bit_depth: u32) -> i32 {
 // sampling inputs the §8.5.2.1-3 steps produce; the positional list
 // mirrors the spec rather than bundling into a struct.
 #[allow(clippy::too_many_arguments)]
-// The generic reference form: the §8.5.2 driver runs the plane form
-// below (round 458); this one stays as the oracle the equivalence
-// test and the cross-check tests read from.
+// The generic reference form: the §8.5.2 driver runs
+// [`block_inter_predict_into`]; this one stays as the oracle the
+// equivalence test and the cross-check tests read from.
 pub(crate) fn block_inter_predict<F>(
     ref_sample: F,
     x: i32,
@@ -340,16 +340,26 @@ where
     pred
 }
 
-/// [`block_inter_predict`] over a row-major sample plane (round 458):
-/// the same §8.5.2.4 arithmetic — the horizontal pass reads the
+/// [`block_inter_predict`] over a [`SampleRows`] reference, for any step
+/// and any reference samples, writing its `w x h` prediction into `out`
+/// (row `r` at `out[ r * out_stride.. ]`) with no heap use for a step
+/// inside the §8.5.2.3 limits.
+///
+/// The same §8.5.2.4 arithmetic — the horizontal pass reads the
 /// reference through `Clip3( 0, lastX, · )` / `Clip3( 0, lastY, · )`
 /// exactly as the generic form does — but a column whose eight-tap
 /// window lies entirely inside `[ 0, lastX ]` reads its taps straight
 /// from the clipped row's slice (no per-tap clip, no per-sample call),
-/// which is every interior column. Bit-identical to the generic form
-/// (the tap products are accumulated in the same order).
+/// which is every interior column, and a phase-0 column is `Clip1` of
+/// its centre sample (the `{ 0, 0, 0, 128, 0, 0, 0, 0 }` kernel's
+/// `Clip1( Round2( 128 * v, 7 ) )`). Bit-identical to the generic form.
+///
+/// The intermediate is a `Clip1` output, so `u16` holds it exactly; it
+/// lives in `scratch` (`intermediateHeight * w` samples: at most
+/// `134 * 64` for the §8.5.2.3 `yStep <= 32`), or on the heap for a
+/// larger (non-conforming) step.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn block_inter_predict_plane<R: SampleRows>(
+fn general_into<R: SampleRows, O: Px>(
     rows_of: &R,
     x: i32,
     y: i32,
@@ -361,77 +371,89 @@ pub(crate) fn block_inter_predict_plane<R: SampleRows>(
     last_x: i32,
     last_y: i32,
     bit_depth: u32,
-) -> Vec<i32> {
+    out: &mut [O],
+    out_stride: usize,
+    scratch: &mut [u16],
+) {
     debug_assert!(interp_filter < 4, "interp_filter must be 0..3");
     debug_assert!(w > 0 && h > 0, "block dimensions must be non-zero");
 
     let filter = &SUBPEL_FILTERS[interp_filter];
     let intermediate_height = ((((h as i32 - 1) * y_step + 15) >> 4) + 8) as usize;
 
-    // Phase 0 is the `{ 0, 0, 0, 128, 0, 0, 0, 0 }` kernel: the filtered
-    // value is the centre sample itself (`Clip1(Round2(128 * v, 7)) == v`
-    // for a sample of the plane). Without scaling, a whole-sample vertical
-    // position reads only intermediate rows 3 ..= h + 2.
+    // Without scaling, a whole-sample vertical position reads only
+    // intermediate rows 3 ..= h + 2 (every vertical phase is 0).
     let rows = if y_step == 16 && (y & SUBPEL_MASK) == 0 {
         3..h + 3
     } else {
         0..intermediate_height
     };
-    let mut intermediate = vec![0i32; intermediate_height * w];
+    let need = intermediate_height * w;
+    let mut spill = Vec::new();
+    let intermediate: &mut [u16] = if need <= scratch.len() {
+        &mut scratch[..need]
+    } else {
+        spill.resize(need, 0u16);
+        &mut spill
+    };
     for r in rows {
         let ref_row = clip3(0, last_y, (y >> 4) + r as i32 - 3) as usize;
         let row = &rows_of.row(ref_row)[..last_x as usize + 1];
-        let px = |c: usize| crate::frame_buf::Px::get(row[c]);
-        let out = &mut intermediate[r * w..(r + 1) * w];
-        for (c, slot) in out.iter_mut().enumerate() {
+        let px = |c: usize| row[c].get();
+        let dst = &mut intermediate[r * w..(r + 1) * w];
+        for (c, slot) in dst.iter_mut().enumerate() {
             let p = x + x_step * c as i32;
             let phase = (p & SUBPEL_MASK) as usize;
-            if phase == 0 {
-                *slot = px(clip3(0, last_x, p >> 4) as usize);
-                continue;
-            }
-            let taps = &filter[phase];
-            let base = (p >> 4) - 3;
-            let mut s = 0i32;
-            if base >= 0 && base + 7 <= last_x {
-                let win = &row[base as usize..base as usize + 8];
-                for (&tap, &v) in taps.iter().zip(win) {
-                    s += tap * crate::frame_buf::Px::get(v);
-                }
+            let v = if phase == 0 {
+                px(clip3(0, last_x, p >> 4) as usize)
             } else {
-                for (t, &tap) in taps.iter().enumerate() {
-                    let ref_col = clip3(0, last_x, base + t as i32);
-                    s += tap * px(ref_col as usize);
+                let taps = &filter[phase];
+                let base = (p >> 4) - 3;
+                let mut s = 0i32;
+                if base >= 0 && base + 7 <= last_x {
+                    let win = &row[base as usize..base as usize + 8];
+                    for (&tap, &v) in taps.iter().zip(win) {
+                        s += tap * v.get();
+                    }
+                } else {
+                    for (t, &tap) in taps.iter().enumerate() {
+                        let ref_col = clip3(0, last_x, base + t as i32);
+                        s += tap * px(ref_col as usize);
+                    }
                 }
-            }
-            *slot = clip1(round2(s, 7), bit_depth);
+                round2(s, 7)
+            };
+            *slot = clip1(v, bit_depth) as u16;
         }
     }
 
-    let mut pred = vec![0i32; h * w];
     for r in 0..h {
         let p = (y & SUBPEL_MASK) + y_step * r as i32;
         let phase = (p & SUBPEL_MASK) as usize;
-        let taps = &filter[phase];
         let base_row = (p >> 4) as usize;
+        let o = &mut out[r * out_stride..r * out_stride + w];
         if phase == 0 {
-            let src = (base_row + 3) * w;
-            pred[r * w..(r + 1) * w].copy_from_slice(&intermediate[src..src + w]);
+            // `Clip1( Round2( 128 * v, 7 ) )` of an in-range intermediate.
+            let src = &intermediate[(base_row + 3) * w..(base_row + 4) * w];
+            for (o, &v) in o.iter_mut().zip(src) {
+                *o = O::put(i32::from(v));
+            }
             continue;
         }
-        for c in 0..w {
+        let taps = &filter[phase];
+        for (c, o) in o.iter_mut().enumerate() {
             let mut s = 0i32;
             for (t, &tap) in taps.iter().enumerate() {
-                s += tap * intermediate[(base_row + t) * w + c];
+                s += tap * i32::from(intermediate[(base_row + t) * w + c]);
             }
-            pred[r * w + c] = clip1(round2(s, 7), bit_depth);
+            *o = O::put(clip1(round2(s, 7), bit_depth));
         }
     }
-    pred
 }
 
-/// [`block_inter_predict_plane`] writing its `w x h` prediction into
-/// `out` (row `r` at `out[ r * out_stride.. ]`).
+/// §8.5.2.4 block inter prediction writing its `w x h` prediction into
+/// `out` (row `r` at `out[ r * out_stride.. ]`), with its working
+/// storage in `scratch` (the heap only for a non-conforming step).
 ///
 /// The common case — an unscaled reference (`xStep == yStep == 16`)
 /// whose whole 8-tap footprint lies inside the plane — runs a direct
@@ -440,13 +462,13 @@ pub(crate) fn block_inter_predict_plane<R: SampleRows>(
 /// same for every column / row); its clamps are no-ops there, so the
 /// bytes are those of the §8.5.2.3 process. Everything else (scaled
 /// references, footprints crossing the plane edge) takes the general
-/// path.
+/// path ([`general_into`]).
 ///
 /// `ref_fits` states that every reference sample lies in `0..1 <<
 /// bit_depth` (a reference decoded at this depth or a lower one) — what
 /// the shortcuts here rely on (a phase-0 pass copies the sample, where
-/// §8.5.2.4 writes `Clip1` of it). A deeper reference takes the
-/// spec-literal [`block_inter_predict`].
+/// §8.5.2.4 writes `Clip1` of it). A deeper reference takes the general
+/// path, which applies every `Clip1`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn block_inter_predict_into<R: SampleRows, O: Px>(
     rows_of: &R,
@@ -465,9 +487,10 @@ pub(crate) fn block_inter_predict_into<R: SampleRows, O: Px>(
     out_stride: usize,
     scratch: &mut [u16; SCRATCH_LEN],
 ) {
-    if !ref_fits {
-        let pred = block_inter_predict(
-            |r, c| rows_of.row(r as usize)[c as usize].get(),
+    let unscaled = x_step == 16 && y_step == 16 && w <= 64 && h <= 64;
+    if !ref_fits || !unscaled {
+        general_into(
+            rows_of,
             x,
             y,
             x_step,
@@ -478,21 +501,18 @@ pub(crate) fn block_inter_predict_into<R: SampleRows, O: Px>(
             last_x,
             last_y,
             bit_depth,
+            out,
+            out_stride,
+            &mut scratch[..],
         );
-        for (r, src) in pred.chunks_exact(w).enumerate() {
-            for (o, &v) in out[r * out_stride..r * out_stride + w].iter_mut().zip(src) {
-                *o = O::put(v);
-            }
-        }
         return;
     }
     let (ix, iy) = (x >> 4, y >> 4);
-    let unscaled = x_step == 16 && y_step == 16 && w <= 64 && h <= 64;
     let inside = ix - 3 >= 0
         && ix + w as i32 + 4 <= last_x + 1
         && iy - 3 >= 0
         && iy + h as i32 + 4 <= last_y + 1;
-    if unscaled && !inside {
+    if !inside {
         // The footprint crosses the plane edge: gather it with the
         // §8.5.2.4 Clip3( 0, lastX / lastY, · ) coordinate clamps applied
         // (edge replication — exactly the samples the per-tap clamped
@@ -524,27 +544,6 @@ pub(crate) fn block_inter_predict_into<R: SampleRows, O: Px>(
             bit_depth,
         );
         unscaled_kernel(&win, args, out, out_stride, scratch);
-        return;
-    }
-    if !unscaled {
-        let pred = block_inter_predict_plane(
-            rows_of,
-            x,
-            y,
-            x_step,
-            y_step,
-            w,
-            h,
-            interp_filter,
-            last_x,
-            last_y,
-            bit_depth,
-        );
-        for (r, src) in pred.chunks_exact(w).enumerate() {
-            for (o, &v) in out[r * out_stride..r * out_stride + w].iter_mut().zip(src) {
-                *o = O::put(v);
-            }
-        }
         return;
     }
     let (ix, iy) = (ix as usize, iy as usize);
@@ -1040,10 +1039,10 @@ fn fir8_lanes<P: Px, O: Px, const C: usize>(
 mod tests {
     use super::*;
 
-    /// The plane form equals the generic form sample for sample across
-    /// every kernel, scaled and unscaled steps, and blocks straddling
-    /// every plane edge (the clipped-window fallback) — a hash-texture
-    /// reference, every phase exercised.
+    /// The general path and the dispatching form equal the generic form
+    /// sample for sample across every kernel, scaled and unscaled steps,
+    /// and blocks straddling every plane edge (the clipped-window
+    /// fallback) — a hash-texture reference, every phase exercised.
     #[test]
     fn plane_form_matches_generic_form_everywhere() {
         let (pw, ph) = (40usize, 28usize);
@@ -1073,12 +1072,29 @@ mod tests {
                                 samples: &samples,
                                 stride: pw,
                             };
-                            let b = block_inter_predict_plane(
-                                &rows, x, y, xs, ys, w, h, filt, last_x, last_y, 8,
+                            // `ref_fits == false` takes the general path at
+                            // every step (scratch left dirty in between).
+                            let mut scratch = Box::new([0xffffu16; SCRATCH_LEN]);
+                            let mut b = vec![0i32; w * h];
+                            block_inter_predict_into(
+                                &rows,
+                                x,
+                                y,
+                                xs,
+                                ys,
+                                w,
+                                h,
+                                filt,
+                                last_x,
+                                last_y,
+                                8,
+                                false,
+                                &mut b,
+                                w,
+                                &mut scratch,
                             );
                             assert_eq!(a, b, "filter {filt} step ({xs},{ys}) {w}x{h} at ({x},{y})");
                             let mut c = vec![0i32; w * h];
-                            let mut scratch = Box::new([0u16; SCRATCH_LEN]);
                             block_inter_predict_into(
                                 &rows,
                                 x,
@@ -1434,5 +1450,61 @@ mod tests {
         // h = 8, yStep = 80 -> intermediateHeight = (((7*80+15)>>4)+8) = 43.
         let pred = block_inter_predict(refp, 0, 0, 16, 80, 4, 8, 0, 63, 63, 8);
         assert_eq!(pred.len(), 4 * 8);
+    }
+
+    /// A step whose intermediate outgrows the scratch (64x64 at yStep 80:
+    /// `323 * 64` samples) still equals the generic form, through the
+    /// heap fallback; a 64x64 block at the conforming `yStep == 32`
+    /// (`134 * 64` samples) fits the scratch.
+    #[test]
+    fn oversized_intermediate_spills_and_matches_generic_form() {
+        let (pw, ph) = (96usize, 96usize);
+        let samples: Vec<i32> = (0..pw * ph)
+            .map(|i| ((i as u64).wrapping_mul(2_654_435_761) >> 20) as i32 & 0xff)
+            .collect();
+        let rows = FlatRows {
+            samples: &samples,
+            stride: pw,
+        };
+        let (last_x, last_y) = (pw as i32 - 1, ph as i32 - 1);
+        for (xs, ys) in [(32, 32), (20, 80), (80, 24)] {
+            for filt in 0..4usize {
+                let (x, y) = (37, 53);
+                let a = block_inter_predict(
+                    |r, c| samples[r as usize * pw + c as usize],
+                    x,
+                    y,
+                    xs,
+                    ys,
+                    64,
+                    64,
+                    filt,
+                    last_x,
+                    last_y,
+                    8,
+                );
+                let mut out = vec![0u16; 64 * 64];
+                let mut scratch = Box::new([0u16; SCRATCH_LEN]);
+                block_inter_predict_into(
+                    &rows,
+                    x,
+                    y,
+                    xs,
+                    ys,
+                    64,
+                    64,
+                    filt,
+                    last_x,
+                    last_y,
+                    8,
+                    true,
+                    &mut out,
+                    64,
+                    &mut scratch,
+                );
+                let out: Vec<i32> = out.iter().map(|&v| i32::from(v)).collect();
+                assert_eq!(a, out, "step ({xs},{ys}) filter {filt}");
+            }
+        }
     }
 }
